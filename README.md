@@ -1,5 +1,9 @@
 # openpgp_wire
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/openpgp-wire@v0.1.0 --name openpgp_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure-Blood (`v0.0.26`) parser, encoder, and certificate inspector for the **OpenPGP binary wire format (RFC 9580 / RFC 4880)**, **ASCII Armor + Radix-64 + CRC-24** (`0x1864CFB`), **Signature Subpackets**, **v4/v6 Key Fingerprints & Key IDs**, and **MPIs (Multi-Precision Integers)**.
 
 - **`caps: []`**, **`0 unsafe`**, **`0 extern service`**, **zero external dependencies** (uses only Blood `std`, including `std.crypto.sha1` and `std.crypto.sha256`).
@@ -52,12 +56,31 @@ pub fn inspect_key(armored: [u8]) -> str fails { openpgp_wire.Error } {
 ## Verification
 
 ```sh
-export BLOOD_DB=/tmp/blood-107-openpgp-wire-db
-export BLOOD_PKG_CACHE=/tmp/blood-107-openpgp-wire-pkg-cache
 blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `pgp` 0.23.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`11822199401563638610`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 107-openpgp-wire Benchmark Workload (RFC 4880 / RFC 9580 ASCII Armor, CRC-24, Packet Framing, v4 Keys/Fingerprints, Signatures & Subpackets)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.372 ms/call | 1.006 ms/call | **Blood 2.70× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1920 KiB | 3300 KiB | -42% |
+| **Native ELF binary** (stripped release) | 258.7 KiB | 1338.2 KiB | -81% |
+| **Release build time** (cold) | 2.6s | 39.6s | 15.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.510 ms/call | 1.534 ms/call | **Blood 3.01× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 117.0 KiB / **39.9 KiB** | 1146.1 KiB / 378.1 KiB | -89% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 75.7 KiB / **31.3 KiB** | 679.9 KiB / 265.3 KiB | -88% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0` (1.37s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.70× faster natively** (`0.372 ms` vs `1.006 ms`) and **Blood is 3.01× faster in WASM32** (-88% `Oz` gz), with `0 unsafe`, `caps: []`, -81% native ELF, and -42% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
