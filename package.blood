@@ -1,0 +1,6 @@
+Package {
+    name: "openpgp_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

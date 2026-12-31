@@ -1,0 +1,687 @@
+namespace openpgp_wire;
+
+/// OpenPGP packet header encoding format (RFC 9580 §4.2).
+@derive(Copy, std.Eq, std.Show)
+pub enum PacketFormat {
+    /// Legacy (RFC 4880 "old") packet header (`0b10_tttt_ll`).
+    Old,
+    /// OpenPGP (RFC 4880 / RFC 9580 "new") packet header (`0b11_tttttt`).
+    New,
+}
+
+/// OpenPGP packet length encoding.
+@derive(Copy, std.Eq, std.Show)
+pub enum PacketLength {
+    Fixed(u32),
+    Indeterminate,
+    Partial(u32),
+}
+
+/// OpenPGP packet type ID / tag (RFC 9580 §5).
+@derive(Copy, std.Eq, std.Show)
+pub enum PacketTag {
+    Pkesk,
+    Signature,
+    Skesk,
+    OnePassSignature,
+    SecretKey,
+    PublicKey,
+    SecretSubkey,
+    CompressedData,
+    SymEncryptedData,
+    Marker,
+    LiteralData,
+    Trust,
+    UserId,
+    PublicSubkey,
+    UserAttribute,
+    Seipd,
+    Mdc,
+    AeadEncryptedData,
+    Padding,
+    Private(u8),
+    Unknown(u8),
+}
+
+pub fn PacketTag.from_u8(v: u8) -> PacketTag {
+    match v {
+        1u8 => .Pkesk,
+        2u8 => .Signature,
+        3u8 => .Skesk,
+        4u8 => .OnePassSignature,
+        5u8 => .SecretKey,
+        6u8 => .PublicKey,
+        7u8 => .SecretSubkey,
+        8u8 => .CompressedData,
+        9u8 => .SymEncryptedData,
+        10u8 => .Marker,
+        11u8 => .LiteralData,
+        12u8 => .Trust,
+        13u8 => .UserId,
+        14u8 => .PublicSubkey,
+        17u8 => .UserAttribute,
+        18u8 => .Seipd,
+        19u8 => .Mdc,
+        20u8 => .AeadEncryptedData,
+        21u8 => .Padding,
+        x if x >= 60u8 && x <= 63u8 => .Private(x),
+        x => .Unknown(x),
+    }
+}
+
+pub fn PacketTag.to_u8(t: PacketTag) -> u8 {
+    match t {
+        .Pkesk => 1u8,
+        .Signature => 2u8,
+        .Skesk => 3u8,
+        .OnePassSignature => 4u8,
+        .SecretKey => 5u8,
+        .PublicKey => 6u8,
+        .SecretSubkey => 7u8,
+        .CompressedData => 8u8,
+        .SymEncryptedData => 9u8,
+        .Marker => 10u8,
+        .LiteralData => 11u8,
+        .Trust => 12u8,
+        .UserId => 13u8,
+        .PublicSubkey => 14u8,
+        .UserAttribute => 17u8,
+        .Seipd => 18u8,
+        .Mdc => 19u8,
+        .AeadEncryptedData => 20u8,
+        .Padding => 21u8,
+        .Private(x) => x,
+        .Unknown(x) => x,
+    }
+}
+
+/// Decoded packet header metadata.
+@derive(Copy, std.Eq, std.Show)
+pub struct PacketHeader {
+    pub format: PacketFormat,
+    pub tag: PacketTag,
+    pub length: PacketLength,
+}
+
+/// Public-key algorithm IDs (RFC 9580 §9.1).
+@derive(Copy, std.Eq, std.Show)
+pub enum PublicKeyAlgorithm {
+    RsaEncryptOrSign,
+    RsaEncryptOnly,
+    RsaSignOnly,
+    ElgamalEncryptOnly,
+    Dsa,
+    Ecdh,
+    Ecdsa,
+    ElgamalEncryptOrSign,
+    DiffieHellman,
+    EdDsaLegacy,
+    X25519,
+    X448,
+    Ed25519,
+    Ed448,
+    Unknown(u8),
+}
+
+pub fn PublicKeyAlgorithm.from_u8(v: u8) -> PublicKeyAlgorithm {
+    match v {
+        1u8 => .RsaEncryptOrSign,
+        2u8 => .RsaEncryptOnly,
+        3u8 => .RsaSignOnly,
+        16u8 => .ElgamalEncryptOnly,
+        17u8 => .Dsa,
+        18u8 => .Ecdh,
+        19u8 => .Ecdsa,
+        20u8 => .ElgamalEncryptOrSign,
+        21u8 => .DiffieHellman,
+        22u8 => .EdDsaLegacy,
+        25u8 => .X25519,
+        26u8 => .X448,
+        27u8 => .Ed25519,
+        28u8 => .Ed448,
+        x => .Unknown(x),
+    }
+}
+
+pub fn PublicKeyAlgorithm.to_u8(a: PublicKeyAlgorithm) -> u8 {
+    match a {
+        .RsaEncryptOrSign => 1u8,
+        .RsaEncryptOnly => 2u8,
+        .RsaSignOnly => 3u8,
+        .ElgamalEncryptOnly => 16u8,
+        .Dsa => 17u8,
+        .Ecdh => 18u8,
+        .Ecdsa => 19u8,
+        .ElgamalEncryptOrSign => 20u8,
+        .DiffieHellman => 21u8,
+        .EdDsaLegacy => 22u8,
+        .X25519 => 25u8,
+        .X448 => 26u8,
+        .Ed25519 => 27u8,
+        .Ed448 => 28u8,
+        .Unknown(x) => x,
+    }
+}
+
+/// Hash algorithm IDs (RFC 9580 §9.5).
+@derive(Copy, std.Eq, std.Show)
+pub enum HashAlgorithm {
+    Md5,
+    Sha1,
+    Ripemd160,
+    Sha256,
+    Sha384,
+    Sha512,
+    Sha224,
+    Sha3_256,
+    Sha3_512,
+    Unknown(u8),
+}
+
+pub fn HashAlgorithm.from_u8(v: u8) -> HashAlgorithm {
+    match v {
+        1u8 => .Md5,
+        2u8 => .Sha1,
+        3u8 => .Ripemd160,
+        8u8 => .Sha256,
+        9u8 => .Sha384,
+        10u8 => .Sha512,
+        11u8 => .Sha224,
+        12u8 => .Sha3_256,
+        14u8 => .Sha3_512,
+        x => .Unknown(x),
+    }
+}
+
+pub fn HashAlgorithm.to_u8(h: HashAlgorithm) -> u8 {
+    match h {
+        .Md5 => 1u8,
+        .Sha1 => 2u8,
+        .Ripemd160 => 3u8,
+        .Sha256 => 8u8,
+        .Sha384 => 9u8,
+        .Sha512 => 10u8,
+        .Sha224 => 11u8,
+        .Sha3_256 => 12u8,
+        .Sha3_512 => 14u8,
+        .Unknown(x) => x,
+    }
+}
+
+/// Expected RFC 9580 v6 signature salt size in octets.
+pub fn HashAlgorithm.v6_salt_len(h: HashAlgorithm) -> Option<u64> {
+    match h {
+        .Sha224 => .Some(16u64),
+        .Sha256 => .Some(16u64),
+        .Sha384 => .Some(24u64),
+        .Sha512 => .Some(32u64),
+        .Sha3_256 => .Some(16u64),
+        .Sha3_512 => .Some(32u64),
+        _ => .None,
+    }
+}
+
+/// Symmetric-key algorithm IDs (RFC 9580 §9.3).
+@derive(Copy, std.Eq, std.Show)
+pub enum SymmetricAlgorithm {
+    Plaintext,
+    Idea,
+    TripleDes,
+    Cast5,
+    Blowfish,
+    Aes128,
+    Aes192,
+    Aes256,
+    Twofish,
+    Camellia128,
+    Camellia192,
+    Camellia256,
+    Unknown(u8),
+}
+
+pub fn SymmetricAlgorithm.from_u8(v: u8) -> SymmetricAlgorithm {
+    match v {
+        0u8 => .Plaintext,
+        1u8 => .Idea,
+        2u8 => .TripleDes,
+        3u8 => .Cast5,
+        4u8 => .Blowfish,
+        7u8 => .Aes128,
+        8u8 => .Aes192,
+        9u8 => .Aes256,
+        10u8 => .Twofish,
+        11u8 => .Camellia128,
+        12u8 => .Camellia192,
+        13u8 => .Camellia256,
+        x => .Unknown(x),
+    }
+}
+
+pub fn SymmetricAlgorithm.to_u8(s: SymmetricAlgorithm) -> u8 {
+    match s {
+        .Plaintext => 0u8,
+        .Idea => 1u8,
+        .TripleDes => 2u8,
+        .Cast5 => 3u8,
+        .Blowfish => 4u8,
+        .Aes128 => 7u8,
+        .Aes192 => 8u8,
+        .Aes256 => 9u8,
+        .Twofish => 10u8,
+        .Camellia128 => 11u8,
+        .Camellia192 => 12u8,
+        .Camellia256 => 13u8,
+        .Unknown(x) => x,
+    }
+}
+
+pub fn SymmetricAlgorithm.block_size(s: SymmetricAlgorithm) -> u64 {
+    match s {
+        .Idea | .TripleDes | .Cast5 | .Blowfish => 8u64,
+        .Aes128 | .Aes192 | .Aes256 | .Twofish | .Camellia128 | .Camellia192 | .Camellia256 => 16u64,
+        _ => 0u64,
+    }
+}
+
+pub fn SymmetricAlgorithm.key_size(s: SymmetricAlgorithm) -> u64 {
+    match s {
+        .Idea | .Cast5 | .Blowfish | .Aes128 | .Camellia128 => 16u64,
+        .TripleDes | .Aes192 | .Camellia192 => 24u64,
+        .Aes256 | .Twofish | .Camellia256 => 32u64,
+        _ => 0u64,
+    }
+}
+
+/// Compression algorithm IDs (RFC 9580 §9.4).
+@derive(Copy, std.Eq, std.Show)
+pub enum CompressionAlgorithm {
+    Uncompressed,
+    Zip,
+    Zlib,
+    BZip2,
+    Unknown(u8),
+}
+
+pub fn CompressionAlgorithm.from_u8(v: u8) -> CompressionAlgorithm {
+    match v {
+        0u8 => .Uncompressed,
+        1u8 => .Zip,
+        2u8 => .Zlib,
+        3u8 => .BZip2,
+        x => .Unknown(x),
+    }
+}
+
+pub fn CompressionAlgorithm.to_u8(c: CompressionAlgorithm) -> u8 {
+    match c {
+        .Uncompressed => 0u8,
+        .Zip => 1u8,
+        .Zlib => 2u8,
+        .BZip2 => 3u8,
+        .Unknown(x) => x,
+    }
+}
+
+/// AEAD algorithm IDs (RFC 9580 §9.6).
+@derive(Copy, std.Eq, std.Show)
+pub enum AeadAlgorithm {
+    None,
+    Eax,
+    Ocb,
+    Gcm,
+    Unknown(u8),
+}
+
+pub fn AeadAlgorithm.from_u8(v: u8) -> AeadAlgorithm {
+    match v {
+        0u8 => .None,
+        1u8 => .Eax,
+        2u8 => .Ocb,
+        3u8 => .Gcm,
+        x => .Unknown(x),
+    }
+}
+
+pub fn AeadAlgorithm.to_u8(a: AeadAlgorithm) -> u8 {
+    match a {
+        .None => 0u8,
+        .Eax => 1u8,
+        .Ocb => 2u8,
+        .Gcm => 3u8,
+        .Unknown(x) => x,
+    }
+}
+
+pub fn AeadAlgorithm.nonce_size(a: AeadAlgorithm) -> Option<u64> {
+    match a {
+        .Eax => .Some(16u64),
+        .Ocb => .Some(15u64),
+        .Gcm => .Some(12u64),
+        _ => .None,
+    }
+}
+
+/// Signature type IDs (RFC 9580 §5.2.1).
+@derive(Copy, std.Eq, std.Show)
+pub enum SignatureType {
+    Binary,
+    Text,
+    Standalone,
+    CertGeneric,
+    CertPersona,
+    CertCasual,
+    CertPositive,
+    SubkeyBinding,
+    PrimaryKeyBinding,
+    DirectKey,
+    KeyRevocation,
+    SubkeyRevocation,
+    CertRevocation,
+    Timestamp,
+    ThirdParty,
+    Unknown(u8),
+}
+
+pub fn SignatureType.from_u8(v: u8) -> SignatureType {
+    match v {
+        0x00u8 => .Binary,
+        0x01u8 => .Text,
+        0x02u8 => .Standalone,
+        0x10u8 => .CertGeneric,
+        0x11u8 => .CertPersona,
+        0x12u8 => .CertCasual,
+        0x13u8 => .CertPositive,
+        0x18u8 => .SubkeyBinding,
+        0x19u8 => .PrimaryKeyBinding,
+        0x1Fu8 => .DirectKey,
+        0x20u8 => .KeyRevocation,
+        0x28u8 => .SubkeyRevocation,
+        0x30u8 => .CertRevocation,
+        0x40u8 => .Timestamp,
+        0x50u8 => .ThirdParty,
+        x => .Unknown(x),
+    }
+}
+
+pub fn SignatureType.to_u8(st: SignatureType) -> u8 {
+    match st {
+        .Binary => 0x00u8,
+        .Text => 0x01u8,
+        .Standalone => 0x02u8,
+        .CertGeneric => 0x10u8,
+        .CertPersona => 0x11u8,
+        .CertCasual => 0x12u8,
+        .CertPositive => 0x13u8,
+        .SubkeyBinding => 0x18u8,
+        .PrimaryKeyBinding => 0x19u8,
+        .DirectKey => 0x1Fu8,
+        .KeyRevocation => 0x20u8,
+        .SubkeyRevocation => 0x28u8,
+        .CertRevocation => 0x30u8,
+        .Timestamp => 0x40u8,
+        .ThirdParty => 0x50u8,
+        .Unknown(x) => x,
+    }
+}
+
+/// Literal Data packet format byte (RFC 9580 §5.9).
+@derive(Copy, std.Eq, std.Show)
+pub enum LiteralFormat {
+    Binary,
+    Text,
+    Utf8,
+    Mime,
+    Other(u8),
+}
+
+pub fn LiteralFormat.from_u8(v: u8) -> LiteralFormat {
+    match v {
+        0x62u8 => .Binary,
+        0x74u8 => .Text,
+        0x75u8 => .Utf8,
+        0x6Du8 => .Mime,
+        x => .Other(x),
+    }
+}
+
+pub fn LiteralFormat.to_u8(f: LiteralFormat) -> u8 {
+    match f {
+        .Binary => 0x62u8,
+        .Text => 0x74u8,
+        .Utf8 => 0x75u8,
+        .Mime => 0x6Du8,
+        .Other(x) => x,
+    }
+}
+
+/// Standard OpenPGP ECC curve OIDs (RFC 9580 §9.2).
+@derive(std.Eq, std.Show)
+pub enum EccCurve {
+    Curve25519Legacy,
+    Ed25519Legacy,
+    NistP256,
+    NistP384,
+    NistP521,
+    BrainpoolP256r1,
+    BrainpoolP384r1,
+    BrainpoolP512r1,
+    Secp256k1,
+    Unknown(Vec<u8>),
+}
+
+priv const OID_CURVE25519_LEGACY: [u8; 10] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x97u8, 0x55u8, 0x01u8, 0x05u8, 0x01u8]
+priv const OID_ED25519_LEGACY: [u8; 9] = [0x2Bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0xDAu8, 0x47u8, 0x0Fu8, 0x01u8]
+priv const OID_NIST_P256: [u8; 8] = [0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x03u8, 0x01u8, 0x07u8]
+priv const OID_NIST_P384: [u8; 5] = [0x2Bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8]
+priv const OID_NIST_P521: [u8; 5] = [0x2Bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8]
+priv const OID_BRAINPOOL_P256R1: [u8; 9] = [0x2Bu8, 0x24u8, 0x03u8, 0x03u8, 0x02u8, 0x08u8, 0x01u8, 0x01u8, 0x07u8]
+priv const OID_BRAINPOOL_P384R1: [u8; 9] = [0x2Bu8, 0x24u8, 0x03u8, 0x03u8, 0x02u8, 0x08u8, 0x01u8, 0x01u8, 0x0Bu8]
+priv const OID_BRAINPOOL_P512R1: [u8; 9] = [0x2Bu8, 0x24u8, 0x03u8, 0x03u8, 0x02u8, 0x08u8, 0x01u8, 0x01u8, 0x0Du8]
+priv const OID_SECP256K1: [u8; 5] = [0x2Bu8, 0x81u8, 0x04u8, 0x00u8, 0x0Au8]
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn EccCurve.from_oid(oid: [u8]) -> EccCurve {
+    if slice_eq(oid, OID_CURVE25519_LEGACY) { return .Curve25519Legacy }
+    if slice_eq(oid, OID_ED25519_LEGACY) { return .Ed25519Legacy }
+    if slice_eq(oid, OID_NIST_P256) { return .NistP256 }
+    if slice_eq(oid, OID_NIST_P384) { return .NistP384 }
+    if slice_eq(oid, OID_NIST_P521) { return .NistP521 }
+    if slice_eq(oid, OID_BRAINPOOL_P256R1) { return .BrainpoolP256r1 }
+    if slice_eq(oid, OID_BRAINPOOL_P384R1) { return .BrainpoolP384r1 }
+    if slice_eq(oid, OID_BRAINPOOL_P512R1) { return .BrainpoolP512r1 }
+    if slice_eq(oid, OID_SECP256K1) { return .Secp256k1 }
+    .Unknown(copy_slice_to_vec(oid))
+}
+
+pub fn EccCurve.push_oid(c: EccCurve, mut out: std.bytes.Bytes) {
+    match c {
+        .Curve25519Legacy => out.push_bytes(OID_CURVE25519_LEGACY),
+        .Ed25519Legacy => out.push_bytes(OID_ED25519_LEGACY),
+        .NistP256 => out.push_bytes(OID_NIST_P256),
+        .NistP384 => out.push_bytes(OID_NIST_P384),
+        .NistP521 => out.push_bytes(OID_NIST_P521),
+        .BrainpoolP256r1 => out.push_bytes(OID_BRAINPOOL_P256R1),
+        .BrainpoolP384r1 => out.push_bytes(OID_BRAINPOOL_P384R1),
+        .BrainpoolP512r1 => out.push_bytes(OID_BRAINPOOL_P512R1),
+        .Secp256k1 => out.push_bytes(OID_SECP256K1),
+        .Unknown(raw) => out.push_bytes(raw.view_of()),
+    }
+}
+
+pub fn EccCurve.oid_len(c: EccCurve) -> u64 {
+    match c {
+        .Curve25519Legacy => 10u64,
+        .Ed25519Legacy => 9u64,
+        .NistP256 => 8u64,
+        .NistP384 => 5u64,
+        .NistP521 => 5u64,
+        .BrainpoolP256r1 => 9u64,
+        .BrainpoolP384r1 => 9u64,
+        .BrainpoolP512r1 => 9u64,
+        .Secp256k1 => 5u64,
+        .Unknown(raw) => raw.len(),
+    }
+}
+
+/// 8-byte OpenPGP Key ID.
+@derive(Copy, std.Eq, std.Show)
+pub struct KeyId {
+    pub bytes: [u8; 8],
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+priv const HEX_UPPER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+]
+
+/// Encodes `data` as lowercase hexadecimal ASCII.
+pub fn hex_encode_lower(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let b: u64 = data[i].to_u64()
+        out.push_byte(HEX_LOWER[(b >> 4u64) & 0x0Fu64])
+        out.push_byte(HEX_LOWER[b & 0x0Fu64])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Encodes `data` as uppercase hexadecimal ASCII.
+pub fn hex_encode_upper(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let b: u64 = data[i].to_u64()
+        out.push_byte(HEX_UPPER[(b >> 4u64) & 0x0Fu64])
+        out.push_byte(HEX_UPPER[b & 0x0Fu64])
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn KeyId.from_bytes(b: [u8; 8]) -> KeyId {
+    KeyId { bytes: b }
+}
+
+pub fn KeyId.is_wildcard(k: KeyId) -> bool {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if k.bytes[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn KeyId.to_hex(k: KeyId) -> str {
+    hex_encode_lower(k.bytes)
+}
+
+pub fn KeyId.to_hex_upper(k: KeyId) -> str {
+    hex_encode_upper(k.bytes)
+}
+
+/// OpenPGP key fingerprint (v4: 20-byte SHA-1, v6: 32-byte SHA-256).
+@derive(std.Eq, std.Show)
+pub enum Fingerprint {
+    V4([u8; 20]),
+    V6([u8; 32]),
+    Other(u8, Vec<u8>),
+}
+
+pub fn Fingerprint.version(fp: Fingerprint) -> u8 {
+    match fp {
+        .V4(_) => 4u8,
+        .V6(_) => 6u8,
+        .Other(v, _) => v,
+    }
+}
+
+pub fn Fingerprint.len(fp: Fingerprint) -> u64 {
+    match fp {
+        .V4(_) => 20u64,
+        .V6(_) => 32u64,
+        .Other(_, bs) => bs.len(),
+    }
+}
+
+pub fn Fingerprint.as_bytes_vec(fp: Fingerprint) -> Vec<u8> {
+    match fp {
+        .V4(arr) => copy_slice_to_vec(arr),
+        .V6(arr) => copy_slice_to_vec(arr),
+        .Other(_, bs) => bs.clone(),
+    }
+}
+
+/// Derives the 8-byte Key ID from the fingerprint (RFC 9580 §5.5.4):
+/// - v4: low-order 64 bits (last 8 bytes)
+/// - v6: high-order 64 bits (first 8 bytes)
+pub fn Fingerprint.key_id(fp: Fingerprint) -> KeyId {
+    let out: [u8; 8] = [0u8; 8]
+    match fp {
+        .V4(arr) => {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                out[i] = arr[12u64 + i]
+                i = i + 1u64
+            }
+        },
+        .V6(arr) => {
+            let i: u64 = 0u64
+            while i < 8u64 {
+                out[i] = arr[i]
+                i = i + 1u64
+            }
+        },
+        .Other(_, bs) => {
+            let n: u64 = bs.len()
+            let start: u64 = if n >= 8u64 { n - 8u64 } else { 0u64 }
+            let dst_off: u64 = if n >= 8u64 { 0u64 } else { 8u64 - n }
+            let i: u64 = start
+            while i < n {
+                out[dst_off + (i - start)] = bs[i]
+                i = i + 1u64
+            }
+        },
+    }
+    KeyId { bytes: out }
+}
+
+pub fn Fingerprint.to_hex(fp: Fingerprint) -> str {
+    match fp {
+        .V4(arr) => hex_encode_lower(arr),
+        .V6(arr) => hex_encode_lower(arr),
+        .Other(_, bs) => hex_encode_lower(bs.view_of()),
+    }
+}
+
+pub fn Fingerprint.to_hex_upper(fp: Fingerprint) -> str {
+    match fp {
+        .V4(arr) => hex_encode_upper(arr),
+        .V6(arr) => hex_encode_upper(arr),
+        .Other(_, bs) => hex_encode_upper(bs.view_of()),
+    }
+}

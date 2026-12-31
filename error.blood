@@ -1,0 +1,27 @@
+namespace openpgp_wire;
+
+/// Maximum nesting depth for recursive structures such as embedded signature subpackets.
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Maximum accepted MPI bit length (matches GnuPG / rPGP).
+pub const MAX_MPI_BITS: u16 = 16384u16
+
+/// Errors returned while decoding or encoding OpenPGP wire and ASCII Armor data.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    UnexpectedEof,
+    InvalidHeader(u8),
+    InvalidTag(u8),
+    InvalidLength,
+    InvalidPartialLength(u8),
+    InvalidArmor(str),
+    InvalidBase64(u8),
+    CrcMismatch(u32, u32),
+    InvalidMpi(str),
+    InvalidVersion(u8),
+    InvalidSubpacket(str),
+    InvalidPacketBody(str),
+    InvalidUtf8,
+    DepthLimitExceeded,
+    TrailingData,
+}

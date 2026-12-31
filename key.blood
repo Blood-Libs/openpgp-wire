@@ -1,0 +1,666 @@
+namespace openpgp_wire;
+
+/// Algorithm-specific public key material (RFC 9580 §5.5.2 & §11).
+@derive(std.Eq, std.Show)
+pub enum PublicKeyParams {
+    Rsa { n: Mpi, e: Mpi },
+    Dsa { p: Mpi, q: Mpi, g: Mpi, y: Mpi },
+    Elgamal { p: Mpi, g: Mpi, y: Mpi },
+    Ecdsa { curve: EccCurve, point: Mpi },
+    Ecdh { curve: EccCurve, point: Mpi, kdf_hash: HashAlgorithm, kdf_sym: SymmetricAlgorithm },
+    EdDsaLegacy { curve: EccCurve, point: Mpi },
+    X25519 { key: [u8; 32] },
+    X448 { key: [u8; 56] },
+    Ed25519 { key: [u8; 32] },
+    Ed448 { key: [u8; 57] },
+    Unknown { data: Vec<u8> },
+}
+
+/// Public-Key (Tag 6) or Public-Subkey (Tag 14) packet body.
+@derive(std.Eq, std.Show)
+pub struct PublicKeyPacket {
+    pub is_subkey: bool,
+    pub version: u8,
+    pub creation_time: u32,
+    pub v3_expiration_days: Option<u16>,
+    pub algorithm: PublicKeyAlgorithm,
+    pub params: PublicKeyParams,
+}
+
+/// String-to-Key (S2K) specifier (RFC 9580 §3.7.1).
+@derive(std.Eq, std.Show)
+pub enum S2kSpecifier {
+    /// Type 0: Simple S2K
+    Simple { hash: HashAlgorithm },
+    /// Type 1: Salted S2K
+    Salted { hash: HashAlgorithm, salt: [u8; 8] },
+    /// Type 3: Iterated and Salted S2K
+    IteratedSalted { hash: HashAlgorithm, salt: [u8; 8], count_byte: u8 },
+    /// Type 4: Argon2 S2K (RFC 9580 §3.7.1.4)
+    Argon2 { salt: [u8; 16], passes: u8, parallelism: u8, memory_exp: u8 },
+    /// Reserved / Private / Unknown S2K
+    Unknown { typ: u8, data: Vec<u8> },
+}
+
+/// Decodes the RFC 9580 §3.7.1.3 coded iteration count byte:
+/// `(16 + (c & 15)) << ((c >> 4) + 6)`.
+pub fn decode_s2k_count(c: u8) -> u64 {
+    let base: u64 = 16u64 + (c.to_u64() & 15u64)
+    let shift: u64 = (c.to_u64() >> 4u64) + 6u64
+    base << shift
+}
+
+/// Decodes the RFC 9580 §3.7.1.4 Argon2 memory size in KiB (`2^memory_exp`).
+pub fn decode_argon2_memory_kib(memory_exp: u8) -> u64 fails { Error } {
+    if memory_exp > 31u8 {
+        fail .InvalidPacketBody("Argon2 memory exponent exceeds 31")
+    }
+    1u64 << memory_exp.to_u64()
+}
+
+pub fn S2kSpecifier.wire_len(s: S2kSpecifier) -> u64 {
+    match s {
+        .Simple { .. } => 2u64,
+        .Salted { .. } => 10u64,
+        .IteratedSalted { .. } => 11u64,
+        .Argon2 { .. } => 20u64,
+        .Unknown { data, .. } => 1u64 + data.len(),
+    }
+}
+
+/// Secret-key S2K usage & cipher/IV metadata (RFC 9580 §3.7.2.1).
+@derive(std.Eq, std.Show)
+pub enum S2kUsage {
+    /// Byte 0: Unprotected secret key material.
+    Unprotected,
+    /// Bytes 1..=252: Legacy CFB encryption without S2K specifier.
+    LegacyCfb { cipher: SymmetricAlgorithm, iv: Vec<u8> },
+    /// Byte 253: AEAD-protected secret key material (RFC 9580).
+    Aead { cipher: SymmetricAlgorithm, aead: AeadAlgorithm, s2k: S2kSpecifier, nonce: Vec<u8> },
+    /// Byte 254: CFB with SHA-1 MDC check.
+    CfbSha1 { cipher: SymmetricAlgorithm, s2k: S2kSpecifier, iv: Vec<u8> },
+    /// Byte 255: Malleable CFB with 16-bit checksum.
+    CfbMalleable { cipher: SymmetricAlgorithm, s2k: S2kSpecifier, iv: Vec<u8> },
+}
+
+/// Secret-Key (Tag 5) or Secret-Subkey (Tag 7) packet body.
+@derive(std.Eq, std.Show)
+pub struct SecretKeyPacket {
+    pub public_key: PublicKeyPacket,
+    pub s2k_usage: S2kUsage,
+    pub secret_data: Vec<u8>,
+}
+
+priv fn read_fixed_32(buf: [u8], pos: u64) -> ([u8; 32], u64) fails { Error } {
+    if pos + 32u64 > buf.len() { fail .UnexpectedEof }
+    let arr: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        arr[i] = buf[pos + i]
+        i = i + 1u64
+    }
+    (arr, pos + 32u64)
+}
+
+priv fn read_fixed_56(buf: [u8], pos: u64) -> ([u8; 56], u64) fails { Error } {
+    if pos + 56u64 > buf.len() { fail .UnexpectedEof }
+    let arr: [u8; 56] = [0u8; 56]
+    let i: u64 = 0u64
+    while i < 56u64 {
+        arr[i] = buf[pos + i]
+        i = i + 1u64
+    }
+    (arr, pos + 56u64)
+}
+
+priv fn read_fixed_57(buf: [u8], pos: u64) -> ([u8; 57], u64) fails { Error } {
+    if pos + 57u64 > buf.len() { fail .UnexpectedEof }
+    let arr: [u8; 57] = [0u8; 57]
+    let i: u64 = 0u64
+    while i < 57u64 {
+        arr[i] = buf[pos + i]
+        i = i + 1u64
+    }
+    (arr, pos + 57u64)
+}
+
+priv fn read_fixed_8(buf: [u8], pos: u64) -> ([u8; 8], u64) fails { Error } {
+    if pos + 8u64 > buf.len() { fail .UnexpectedEof }
+    let arr: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        arr[i] = buf[pos + i]
+        i = i + 1u64
+    }
+    (arr, pos + 8u64)
+}
+
+priv fn read_fixed_16(buf: [u8], pos: u64) -> ([u8; 16], u64) fails { Error } {
+    if pos + 16u64 > buf.len() { fail .UnexpectedEof }
+    let arr: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        arr[i] = buf[pos + i]
+        i = i + 1u64
+    }
+    (arr, pos + 16u64)
+}
+
+priv fn decode_oid(buf: [u8], pos: u64) -> (EccCurve, u64) fails { Error } {
+    if pos >= buf.len() { fail .UnexpectedEof }
+    let oid_len: u64 = buf[pos].to_u64()
+    if oid_len == 0u64 || oid_len == 255u64 {
+        fail .InvalidPacketBody("invalid ECC curve OID length")
+    }
+    if pos + 1u64 + oid_len > buf.len() { fail .UnexpectedEof }
+    let curve: EccCurve = EccCurve.from_oid(buf[(pos + 1u64)..(pos + 1u64 + oid_len)])
+    (curve, pos + 1u64 + oid_len)
+}
+
+priv fn decode_public_params(alg: PublicKeyAlgorithm, buf: [u8], pos: u64, limit: u64) -> (PublicKeyParams, u64) fails { Error } {
+    let slice: [u8] = buf[0u64..limit]
+    match alg {
+        .RsaEncryptOrSign | .RsaEncryptOnly | .RsaSignOnly => {
+            let (n_mpi, p1) = decode_mpi(slice, pos)?
+            let (e_mpi, p2) = decode_mpi(slice, p1)?
+            (.Rsa { n: move n_mpi, e: move e_mpi }, p2)
+        },
+        .Dsa => {
+            let (p_mpi, p1) = decode_mpi(slice, pos)?
+            let (q_mpi, p2) = decode_mpi(slice, p1)?
+            let (g_mpi, p3) = decode_mpi(slice, p2)?
+            let (y_mpi, p4) = decode_mpi(slice, p3)?
+            (.Dsa { p: move p_mpi, q: move q_mpi, g: move g_mpi, y: move y_mpi }, p4)
+        },
+        .ElgamalEncryptOnly | .ElgamalEncryptOrSign => {
+            let (p_mpi, p1) = decode_mpi(slice, pos)?
+            let (g_mpi, p2) = decode_mpi(slice, p1)?
+            let (y_mpi, p3) = decode_mpi(slice, p2)?
+            (.Elgamal { p: move p_mpi, g: move g_mpi, y: move y_mpi }, p3)
+        },
+        .Ecdsa => {
+            let (curve, p1) = decode_oid(slice, pos)?
+            let (pt, p2) = decode_mpi(slice, p1)?
+            (.Ecdsa { curve: move curve, point: move pt }, p2)
+        },
+        .EdDsaLegacy => {
+            let (curve, p1) = decode_oid(slice, pos)?
+            let (pt, p2) = decode_mpi(slice, p1)?
+            (.EdDsaLegacy { curve: move curve, point: move pt }, p2)
+        },
+        .Ecdh => {
+            let (curve, p1) = decode_oid(slice, pos)?
+            let (pt, p2) = decode_mpi(slice, p1)?
+            if p2 + 4u64 > limit { fail .UnexpectedEof }
+            let kdf_len: u8 = slice[p2]
+            let kdf_res: u8 = slice[p2 + 1u64]
+            if kdf_len != 3u8 || kdf_res != 1u8 {
+                fail .InvalidPacketBody("invalid ECDH KDF parameters")
+            }
+            let kdf_hash: HashAlgorithm = HashAlgorithm.from_u8(slice[p2 + 2u64])
+            let kdf_sym: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(slice[p2 + 3u64])
+            (.Ecdh { curve: move curve, point: move pt, kdf_hash: kdf_hash, kdf_sym: kdf_sym }, p2 + 4u64)
+        },
+        .X25519 => {
+            let (k, p1) = read_fixed_32(slice, pos)?
+            (.X25519 { key: k }, p1)
+        },
+        .X448 => {
+            let (k, p1) = read_fixed_56(slice, pos)?
+            (.X448 { key: k }, p1)
+        },
+        .Ed25519 => {
+            let (k, p1) = read_fixed_32(slice, pos)?
+            (.Ed25519 { key: k }, p1)
+        },
+        .Ed448 => {
+            let (k, p1) = read_fixed_57(slice, pos)?
+            (.Ed448 { key: k }, p1)
+        },
+        _ => {
+            let raw: Vec<u8> = copy_slice_to_vec(slice[pos..limit])
+            (.Unknown { data: move raw }, limit)
+        },
+    }
+}
+
+/// Appends the algorithm-specific public key material bytes into `out`.
+pub fn encode_public_params(mut out: std.bytes.Bytes, params: PublicKeyParams) {
+    match params {
+        .Rsa { n, e } => {
+            encode_mpi(mut out, n)
+            encode_mpi(mut out, e)
+        },
+        .Dsa { p, q, g, y } => {
+            encode_mpi(mut out, p)
+            encode_mpi(mut out, q)
+            encode_mpi(mut out, g)
+            encode_mpi(mut out, y)
+        },
+        .Elgamal { p, g, y } => {
+            encode_mpi(mut out, p)
+            encode_mpi(mut out, g)
+            encode_mpi(mut out, y)
+        },
+        .Ecdsa { curve, point } => {
+            out.push_byte(curve.oid_len().to_u8())
+            curve.push_oid(mut out)
+            encode_mpi(mut out, point)
+        },
+        .EdDsaLegacy { curve, point } => {
+            out.push_byte(curve.oid_len().to_u8())
+            curve.push_oid(mut out)
+            encode_mpi(mut out, point)
+        },
+        .Ecdh { curve, point, kdf_hash, kdf_sym } => {
+            out.push_byte(curve.oid_len().to_u8())
+            curve.push_oid(mut out)
+            encode_mpi(mut out, point)
+            out.push_byte(3u8)
+            out.push_byte(1u8)
+            out.push_byte(kdf_hash.to_u8())
+            out.push_byte(kdf_sym.to_u8())
+        },
+        .X25519 { key } => out.push_bytes(key),
+        .X448 { key } => out.push_bytes(key),
+        .Ed25519 { key } => out.push_bytes(key),
+        .Ed448 { key } => out.push_bytes(key),
+        .Unknown { data } => out.push_bytes(data.view_of()),
+    }
+}
+
+/// Returns the encoded byte length of `params`.
+pub fn PublicKeyParams.wire_len(pp: PublicKeyParams) -> u64 {
+    match pp {
+        .Rsa { n, e } => n.wire_len() + e.wire_len(),
+        .Dsa { p, q, g, y } => p.wire_len() + q.wire_len() + g.wire_len() + y.wire_len(),
+        .Elgamal { p, g, y } => p.wire_len() + g.wire_len() + y.wire_len(),
+        .Ecdsa { curve, point } => 1u64 + curve.oid_len() + point.wire_len(),
+        .EdDsaLegacy { curve, point } => 1u64 + curve.oid_len() + point.wire_len(),
+        .Ecdh { curve, point, .. } => 1u64 + curve.oid_len() + point.wire_len() + 4u64,
+        .X25519 { .. } => 32u64,
+        .X448 { .. } => 56u64,
+        .Ed25519 { .. } => 32u64,
+        .Ed448 { .. } => 57u64,
+        .Unknown { data } => data.len(),
+    }
+}
+
+/// Parses the public-key prefix from `buf[pos..]` (used for both PublicKey and SecretKey packets).
+/// Returns `(PublicKeyPacket, next_pos)`.
+pub fn decode_public_key_prefix(buf: [u8], pos: u64, is_subkey: bool) -> (PublicKeyPacket, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n { fail .UnexpectedEof }
+    let version: u8 = buf[pos]
+    let p: u64 = pos + 1u64
+    if version == 4u8 {
+        if p + 5u64 > n { fail .UnexpectedEof }
+        let created: u32 = std.bytes.load_u32_be(buf, p)
+        let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(buf[p + 4u64])
+        p = p + 5u64
+        let (params, next_p) = decode_public_params(alg, buf, p, n)?
+        return (PublicKeyPacket {
+            is_subkey: is_subkey,
+            version: 4u8,
+            creation_time: created,
+            v3_expiration_days: .None,
+            algorithm: alg,
+            params: move params,
+        }, next_p)
+    }
+    if version == 6u8 {
+        if p + 9u64 > n { fail .UnexpectedEof }
+        let created: u32 = std.bytes.load_u32_be(buf, p)
+        let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(buf[p + 4u64])
+        let mat_len: u64 = std.bytes.load_u32_be(buf, p + 5u64).to_u64()
+        p = p + 9u64
+        if mat_len == 0u64 || p + mat_len > n {
+            fail .InvalidPacketBody("invalid v6 public key material length")
+        }
+        let mat_end: u64 = p + mat_len
+        let (params, next_p) = decode_public_params(alg, buf, p, mat_end)?
+        if next_p != mat_end {
+            fail .InvalidPacketBody("v6 public key material length mismatch")
+        }
+        return (PublicKeyPacket {
+            is_subkey: is_subkey,
+            version: 6u8,
+            creation_time: created,
+            v3_expiration_days: .None,
+            algorithm: alg,
+            params: move params,
+        }, mat_end)
+    }
+    if version == 2u8 || version == 3u8 {
+        if p + 7u64 > n { fail .UnexpectedEof }
+        let created: u32 = std.bytes.load_u32_be(buf, p)
+        let exp: u16 = std.bytes.load_u16_be(buf, p + 4u64)
+        let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(buf[p + 6u64])
+        p = p + 7u64
+        let (params, next_p) = decode_public_params(alg, buf, p, n)?
+        return (PublicKeyPacket {
+            is_subkey: is_subkey,
+            version: version,
+            creation_time: created,
+            v3_expiration_days: .Some(exp),
+            algorithm: alg,
+            params: move params,
+        }, next_p)
+    }
+    fail .InvalidVersion(version)
+}
+
+/// Decodes a complete Public-Key (Tag 6) or Public-Subkey (Tag 14) body.
+pub fn decode_public_key_body(body: [u8], is_subkey: bool) -> PublicKeyPacket fails { Error } {
+    let (pk, end_pos) = decode_public_key_prefix(body, 0u64, is_subkey)?
+    if end_pos != body.len() {
+        fail .TrailingData
+    }
+    pk
+}
+
+/// Encodes a `PublicKeyPacket` body into `out`.
+pub fn encode_public_key_body(mut out: std.bytes.Bytes, pk: PublicKeyPacket) fails { Error } {
+    out.push_byte(pk.version)
+    out.push_u32_be(pk.creation_time)
+    if pk.version == 2u8 || pk.version == 3u8 {
+        let exp: u16 = match pk.v3_expiration_days {
+            .Some(d) => d,
+            .None => 0u16,
+        }
+        out.push_u16_be(exp)
+        out.push_byte(pk.algorithm.to_u8())
+        encode_public_params(mut out, pk.params)
+        return
+    }
+    out.push_byte(pk.algorithm.to_u8())
+    if pk.version == 6u8 {
+        let mat_len: u64 = pk.params.wire_len()
+        if mat_len > 0xFFFF_FFFFu64 { fail .InvalidLength }
+        out.push_u32_be(mat_len.to_u32())
+        encode_public_params(mut out, pk.params)
+        return
+    }
+    if pk.version == 4u8 {
+        encode_public_params(mut out, pk.params)
+        return
+    }
+    fail .InvalidVersion(pk.version)
+}
+
+/// Computes the exact OpenPGP Fingerprint (RFC 9580 §5.5.4):
+/// - v4: 20-byte `SHA-1(0x99 || u16_be(pub_body_len) || pub_body)`
+/// - v6: 32-byte `SHA-256(0x9B || u32_be(pub_body_len) || pub_body)`
+pub fn PublicKeyPacket.fingerprint(pk: PublicKeyPacket) -> Fingerprint fails { Error } {
+    if pk.version == 4u8 {
+        let body_len: u64 = 6u64 + pk.params.wire_len()
+        if body_len > 0xFFFFu64 { fail .InvalidLength }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64 + body_len)
+        buf.push_byte(0x99u8)
+        buf.push_u16_be(body_len.to_u16())
+        encode_public_key_body(mut buf, pk)?
+        let digest: [u8; 20] = std.crypto.sha1(buf.view_of())
+        return .V4(digest)
+    }
+    if pk.version == 6u8 {
+        let body_len: u64 = 10u64 + pk.params.wire_len()
+        if body_len > 0xFFFF_FFFFu64 { fail .InvalidLength }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + body_len)
+        buf.push_byte(0x9Bu8)
+        buf.push_u32_be(body_len.to_u32())
+        encode_public_key_body(mut buf, pk)?
+        let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+        return .V6(digest)
+    }
+    fail .InvalidVersion(pk.version)
+}
+
+/// Derives the 8-byte Key ID for this key packet.
+pub fn PublicKeyPacket.key_id(pk: PublicKeyPacket) -> KeyId fails { Error } {
+    let fp: Fingerprint = pk.fingerprint()?
+    fp.key_id()
+}
+
+/// Decodes a String-to-Key (S2K) specifier starting at `buf[pos..]`.
+pub fn decode_s2k(buf: [u8], pos: u64) -> (S2kSpecifier, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n { fail .UnexpectedEof }
+    let typ: u8 = buf[pos]
+    let p: u64 = pos + 1u64
+    if typ == 0u8 {
+        if p >= n { fail .UnexpectedEof }
+        return (.Simple { hash: HashAlgorithm.from_u8(buf[p]) }, p + 1u64)
+    }
+    if typ == 1u8 {
+        if p + 9u64 > n { fail .UnexpectedEof }
+        let h: HashAlgorithm = HashAlgorithm.from_u8(buf[p])
+        let (salt, p2) = read_fixed_8(buf, p + 1u64)?
+        return (.Salted { hash: h, salt: salt }, p2)
+    }
+    if typ == 3u8 {
+        if p + 10u64 > n { fail .UnexpectedEof }
+        let h: HashAlgorithm = HashAlgorithm.from_u8(buf[p])
+        let (salt, p2) = read_fixed_8(buf, p + 1u64)?
+        let c: u8 = buf[p2]
+        return (.IteratedSalted { hash: h, salt: salt, count_byte: c }, p2 + 1u64)
+    }
+    if typ == 4u8 {
+        if p + 19u64 > n { fail .UnexpectedEof }
+        let (salt, p2) = read_fixed_16(buf, p)?
+        let t: u8 = buf[p2]
+        let par: u8 = buf[p2 + 1u64]
+        let mem: u8 = buf[p2 + 2u64]
+        return (.Argon2 { salt: salt, passes: t, parallelism: par, memory_exp: mem }, p2 + 3u64)
+    }
+    let rest: Vec<u8> = copy_slice_to_vec(buf[p..n])
+    (.Unknown { typ: typ, data: move rest }, n)
+}
+
+/// Encodes an `S2kSpecifier` into `out`.
+pub fn encode_s2k(mut out: std.bytes.Bytes, s2k: S2kSpecifier) {
+    match s2k {
+        .Simple { hash } => {
+            out.push_byte(0u8)
+            out.push_byte(hash.to_u8())
+        },
+        .Salted { hash, salt } => {
+            out.push_byte(1u8)
+            out.push_byte(hash.to_u8())
+            out.push_bytes(salt)
+        },
+        .IteratedSalted { hash, salt, count_byte } => {
+            out.push_byte(3u8)
+            out.push_byte(hash.to_u8())
+            out.push_bytes(salt)
+            out.push_byte(count_byte)
+        },
+        .Argon2 { salt, passes, parallelism, memory_exp } => {
+            out.push_byte(4u8)
+            out.push_bytes(salt)
+            out.push_byte(passes)
+            out.push_byte(parallelism)
+            out.push_byte(memory_exp)
+        },
+        .Unknown { typ, data } => {
+            out.push_byte(typ)
+            out.push_bytes(data.view_of())
+        },
+    }
+}
+
+/// Decodes a Secret-Key (Tag 5) or Secret-Subkey (Tag 7) body.
+pub fn decode_secret_key_body(body: [u8], is_subkey: bool) -> SecretKeyPacket fails { Error } {
+    let (pk, p0) = decode_public_key_prefix(body, 0u64, is_subkey)?
+    let n: u64 = body.len()
+    if p0 >= n { fail .UnexpectedEof }
+    let usage_byte: u8 = body[p0]
+    let p: u64 = p0 + 1u64
+
+    if pk.version == 6u8 && usage_byte != 0u8 && usage_byte != 253u8 && usage_byte != 254u8 {
+        fail .InvalidPacketBody("v6 secret key only allows S2K usage 0, 253, or 254")
+    }
+
+    if usage_byte == 0u8 {
+        let rest: Vec<u8> = copy_slice_to_vec(body[p..n])
+        return SecretKeyPacket {
+            public_key: move pk,
+            s2k_usage: .Unprotected,
+            secret_data: move rest,
+        }
+    }
+
+    // In v6 encrypted secret keys, a 1-octet cumulative length precedes the S2K parameters.
+    let v6_s2k_end: Option<u64> = if pk.version == 6u8 {
+        if p >= n { fail .UnexpectedEof }
+        let s2k_params_len: u64 = body[p].to_u64()
+        p = p + 1u64
+        if s2k_params_len == 0u64 || p + s2k_params_len > n {
+            fail .InvalidPacketBody("invalid v6 S2K parameter length")
+        }
+        .Some(p + s2k_params_len)
+    } else {
+        .None
+    }
+
+    let usage: S2kUsage = if usage_byte == 253u8 {
+        if p + 2u64 > n { fail .UnexpectedEof }
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(body[p])
+        let aead: AeadAlgorithm = AeadAlgorithm.from_u8(body[p + 1u64])
+        p = p + 2u64
+        let expected_s2k_len: Option<u64> = if pk.version == 6u8 {
+            if p >= n { fail .UnexpectedEof }
+            let l: u64 = body[p].to_u64()
+            p = p + 1u64
+            .Some(l)
+        } else {
+            .None
+        }
+        let s2k_start: u64 = p
+        let (s2k, p_after_s2k) = decode_s2k(body, p)?
+        match expected_s2k_len {
+            .Some(el) => {
+                if p_after_s2k - s2k_start != el {
+                    fail .InvalidPacketBody("v6 S2K specifier length mismatch")
+                }
+            },
+            .None => (),
+        }
+        p = p_after_s2k
+        let nonce_len: u64 = match aead.nonce_size() {
+            .Some(nl) => nl,
+            .None => fail .InvalidPacketBody("unsupported AEAD algorithm in secret key"),
+        }
+        if p + nonce_len > n { fail .UnexpectedEof }
+        let nonce: Vec<u8> = copy_slice_to_vec(body[p..(p + nonce_len)])
+        p = p + nonce_len
+        .Aead { cipher: cipher, aead: aead, s2k: move s2k, nonce: move nonce }
+    } else if usage_byte == 254u8 || usage_byte == 255u8 {
+        if p >= n { fail .UnexpectedEof }
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(body[p])
+        p = p + 1u64
+        let expected_s2k_len: Option<u64> = if pk.version == 6u8 && usage_byte == 254u8 {
+            if p >= n { fail .UnexpectedEof }
+            let l: u64 = body[p].to_u64()
+            p = p + 1u64
+            .Some(l)
+        } else {
+            .None
+        }
+        let s2k_start: u64 = p
+        let (s2k, p_after_s2k) = decode_s2k(body, p)?
+        match expected_s2k_len {
+            .Some(el) => {
+                if p_after_s2k - s2k_start != el {
+                    fail .InvalidPacketBody("v6 S2K specifier length mismatch")
+                }
+            },
+            .None => (),
+        }
+        p = p_after_s2k
+        let bs: u64 = cipher.block_size()
+        if bs == 0u64 || p + bs > n { fail .InvalidPacketBody("invalid cipher block size or truncated IV") }
+        let iv: Vec<u8> = copy_slice_to_vec(body[p..(p + bs)])
+        p = p + bs
+        if usage_byte == 254u8 {
+            .CfbSha1 { cipher: cipher, s2k: move s2k, iv: move iv }
+        } else {
+            .CfbMalleable { cipher: cipher, s2k: move s2k, iv: move iv }
+        }
+    } else {
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(usage_byte)
+        let bs: u64 = cipher.block_size()
+        if bs == 0u64 || p + bs > n { fail .InvalidPacketBody("invalid legacy CFB cipher or truncated IV") }
+        let iv: Vec<u8> = copy_slice_to_vec(body[p..(p + bs)])
+        p = p + bs
+        .LegacyCfb { cipher: cipher, iv: move iv }
+    }
+
+    match v6_s2k_end {
+        .Some(expected_end) => {
+            if p != expected_end {
+                fail .InvalidPacketBody("v6 cumulative S2K parameter length mismatch")
+            }
+        },
+        .None => (),
+    }
+
+    let secret_data: Vec<u8> = copy_slice_to_vec(body[p..n])
+    SecretKeyPacket {
+        public_key: move pk,
+        s2k_usage: move usage,
+        secret_data: move secret_data,
+    }
+}
+
+/// Encodes a `SecretKeyPacket` body into `out`.
+pub fn encode_secret_key_body(mut out: std.bytes.Bytes, sk: SecretKeyPacket) fails { Error } {
+    let ver: u8 = sk.public_key.version
+    encode_public_key_body(mut out, sk.public_key)?
+    match sk.s2k_usage {
+        .Unprotected => {
+            out.push_byte(0u8)
+        },
+        .LegacyCfb { cipher, iv } => {
+            out.push_byte(cipher.to_u8())
+            out.push_bytes(iv.view_of())
+        },
+        .Aead { cipher, aead, s2k, nonce } => {
+            out.push_byte(253u8)
+            let s2k_len: u64 = s2k.wire_len()
+            if ver == 6u8 {
+                let total: u64 = 2u64 + 1u64 + s2k_len + nonce.len()
+                if total > 255u64 || s2k_len > 255u64 { fail .InvalidLength }
+                out.push_byte(total.to_u8())
+            }
+            out.push_byte(cipher.to_u8())
+            out.push_byte(aead.to_u8())
+            if ver == 6u8 {
+                out.push_byte(s2k_len.to_u8())
+            }
+            encode_s2k(mut out, s2k)
+            out.push_bytes(nonce.view_of())
+        },
+        .CfbSha1 { cipher, s2k, iv } => {
+            out.push_byte(254u8)
+            let s2k_len: u64 = s2k.wire_len()
+            if ver == 6u8 {
+                let total: u64 = 1u64 + 1u64 + s2k_len + iv.len()
+                if total > 255u64 || s2k_len > 255u64 { fail .InvalidLength }
+                out.push_byte(total.to_u8())
+            }
+            out.push_byte(cipher.to_u8())
+            if ver == 6u8 {
+                out.push_byte(s2k_len.to_u8())
+            }
+            encode_s2k(mut out, s2k)
+            out.push_bytes(iv.view_of())
+        },
+        .CfbMalleable { cipher, s2k, iv } => {
+            out.push_byte(255u8)
+            out.push_byte(cipher.to_u8())
+            encode_s2k(mut out, s2k)
+            out.push_bytes(iv.view_of())
+        },
+    }
+    out.push_bytes(sk.secret_data.view_of())
+}

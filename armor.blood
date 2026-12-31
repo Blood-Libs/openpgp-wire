@@ -1,0 +1,582 @@
+namespace openpgp_wire;
+
+/// Standard Radix-64 / Base64 encoding alphabet.
+priv const B64_ENC: [u8; 64] = [
+    0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    0x49u8, 0x4Au8, 0x4Bu8, 0x4Cu8, 0x4Du8, 0x4Eu8, 0x4Fu8, 0x50u8,
+    0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+    0x59u8, 0x5Au8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+    0x67u8, 0x68u8, 0x69u8, 0x6Au8, 0x6Bu8, 0x6Cu8, 0x6Du8, 0x6Eu8,
+    0x6Fu8, 0x70u8, 0x71u8, 0x72u8, 0x73u8, 0x74u8, 0x75u8, 0x76u8,
+    0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x30u8, 0x31u8, 0x32u8, 0x33u8,
+    0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x2Bu8, 0x2Fu8,
+]
+
+/// 256-byte Radix-64 decode table:
+/// - `0..=63`: valid 6-bit value
+/// - `64`: `'='` padding
+/// - `254`: ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`)
+/// - `255`: invalid byte
+priv const B64_DEC: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 254u8, 254u8, 255u8, 255u8, 254u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    254u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,  62u8, 255u8, 255u8, 255u8,  63u8,
+     52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  58u8,  59u8,  60u8,  61u8, 255u8, 255u8, 255u8,  64u8, 255u8, 255u8,
+    255u8,   0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,  10u8,  11u8,  12u8,  13u8,  14u8,
+     15u8,  16u8,  17u8,  18u8,  19u8,  20u8,  21u8,  22u8,  23u8,  24u8,  25u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8,  26u8,  27u8,  28u8,  29u8,  30u8,  31u8,  32u8,  33u8,  34u8,  35u8,  36u8,  37u8,  38u8,  39u8,  40u8,
+     41u8,  42u8,  43u8,  44u8,  45u8,  46u8,  47u8,  48u8,  49u8,  50u8,  51u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// ASCII Armor block type (RFC 9580 §6.2).
+@derive(std.Eq, std.Show)
+pub enum ArmorType {
+    PublicKey,
+    PrivateKey,
+    Message,
+    Signature,
+    SignedMessage,
+    ArmoredFile,
+    MessagePart(u32, u32),
+    Other(str),
+}
+
+pub fn ArmorType.label(t: ArmorType) -> str {
+    match t {
+        .PublicKey => "PGP PUBLIC KEY BLOCK",
+        .PrivateKey => "PGP PRIVATE KEY BLOCK",
+        .Message => "PGP MESSAGE",
+        .Signature => "PGP SIGNATURE",
+        .SignedMessage => "PGP SIGNED MESSAGE",
+        .ArmoredFile => "PGP ARMORED FILE",
+        .MessagePart(x, y) => {
+            if y == 0u32 {
+                "PGP MESSAGE, PART $x"
+            } else {
+                "PGP MESSAGE, PART $x/$y"
+            }
+        },
+        .Other(s) => s.clone(),
+    }
+}
+
+/// Armor header key-value pair (e.g. `Version`, `Comment`, `Charset`, `MessageID`).
+@derive(std.Eq, std.Show)
+pub struct ArmorHeader {
+    pub key: str,
+    pub value: str,
+}
+
+/// Decoded ASCII Armor block.
+@derive(std.Eq, std.Show)
+pub struct ArmorBlock {
+    pub block_type: ArmorType,
+    pub headers: Vec<ArmorHeader>,
+    pub body: Vec<u8>,
+    /// CRC-24 parsed from the `=XXXX` line, if present.
+    pub checksum: Option<u32>,
+    /// CRC-24 computed over `body`.
+    pub computed_crc24: u32,
+}
+
+priv fn starts_with_bytes(buf: [u8], pos: u64, pat: [u8]) -> bool {
+    let plen: u64 = pat.len()
+    if pos + plen > buf.len() { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if buf[pos + i] != pat[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_line_end(buf: [u8], start: u64) -> (u64, u64) {
+    // Returns (content_end_without_crlf, next_line_start).
+    let n: u64 = buf.len()
+    let i: u64 = start
+    while i < n {
+        let b: u8 = buf[i]
+        if b == 0x0Au8 {
+            let content_end: u64 = if i > start && buf[i - 1u64] == 0x0Du8 { i - 1u64 } else { i }
+            return (content_end, i + 1u64)
+        }
+        i = i + 1u64
+    }
+    let content_end: u64 = if n > start && buf[n - 1u64] == 0x0Du8 { n - 1u64 } else { n }
+    (content_end, n)
+}
+
+priv fn trim_trailing_ws(buf: [u8], start: u64, end: u64) -> u64 {
+    let e: u64 = end
+    while e > start {
+        let b: u8 = buf[e - 1u64]
+        if b == 0x20u8 || b == 0x09u8 {
+            e = e - 1u64
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn parse_u32_ascii(buf: [u8]) -> Option<u32> {
+    if buf.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < buf.len() {
+        let b: u8 = buf[i]
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+        i = i + 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_armor_type(label: [u8]) -> ArmorType fails { Error } {
+    if slice_eq(label, "PGP PUBLIC KEY BLOCK") { return .PublicKey }
+    if slice_eq(label, "PGP PRIVATE KEY BLOCK") { return .PrivateKey }
+    if slice_eq(label, "PGP MESSAGE") { return .Message }
+    if slice_eq(label, "PGP SIGNATURE") { return .Signature }
+    if slice_eq(label, "PGP SIGNED MESSAGE") { return .SignedMessage }
+    if slice_eq(label, "PGP ARMORED FILE") { return .ArmoredFile }
+    let part_prefix: [u8] = "PGP MESSAGE, PART "
+    if starts_with_bytes(label, 0u64, part_prefix) {
+        let rest: [u8] = label[part_prefix.len()..label.len()]
+        let slash: u64 = rest.len()
+        let i: u64 = 0u64
+        while i < rest.len() {
+            if rest[i] == 0x2Fu8 {
+                slash = i
+                break
+            }
+            i = i + 1u64
+        }
+        if slash < rest.len() {
+            match parse_u32_ascii(rest[0u64..slash]) {
+                .Some(x) => {
+                    match parse_u32_ascii(rest[(slash + 1u64)..rest.len()]) {
+                        .Some(y) => return .MessagePart(x, y),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        } else {
+            match parse_u32_ascii(rest) {
+                .Some(x) => return .MessagePart(x, 0u32),
+                .None => (),
+            }
+        }
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(label)?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+    .Other(s)
+}
+
+/// Decodes a 4-character Radix-64 CRC-24 value (without the leading `'='`).
+pub fn decode_crc24_radix64(chars: [u8]) -> u32 fails { Error } {
+    if chars.len() != 4u64 {
+        fail .InvalidArmor("CRC-24 checksum must be 4 Radix-64 characters")
+    }
+    let v0: u8 = B64_DEC[chars[0u64].to_u64()]
+    let v1: u8 = B64_DEC[chars[1u64].to_u64()]
+    let v2: u8 = B64_DEC[chars[2u64].to_u64()]
+    let v3: u8 = B64_DEC[chars[3u64].to_u64()]
+    if ((v0 | v1 | v2 | v3) & 0xC0u8) != 0u8 {
+        fail .InvalidArmor("invalid character in CRC-24 checksum")
+    }
+    (v0.to_u32() << 18u32)
+        | (v1.to_u32() << 12u32)
+        | (v2.to_u32() << 6u32)
+        | v3.to_u32()
+}
+
+/// Decodes Radix-64 (Base64 ignoring ASCII whitespace) using a fast 4-byte path.
+pub fn decode_radix64(input: [u8]) -> Vec<u8> fails { Error } {
+    let n: u64 = input.len()
+    let cap: u64 = ((n * 3u64) >> 2u64) + 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let p: u64 = 0u64
+    let quad: [u8; 4] = [0u8; 4]
+    let qlen: u64 = 0u64
+    let saw_pad: bool = false
+
+    while p < n {
+        // Fast path: aligned quad buffer + 4 contiguous valid Base64 bytes (no whitespace/padding).
+        if qlen == 0u64 && !saw_pad {
+            while p + 4u64 <= n {
+                let v0: u8 = B64_DEC[input[p].to_u64()]
+                let v1: u8 = B64_DEC[input[p + 1u64].to_u64()]
+                let v2: u8 = B64_DEC[input[p + 2u64].to_u64()]
+                let v3: u8 = B64_DEC[input[p + 3u64].to_u64()]
+                if ((v0 | v1 | v2 | v3) & 0xC0u8) != 0u8 {
+                    break
+                }
+                out.push_byte((v0 << 2u8) | (v1 >> 4u8))
+                out.push_byte(((v1 & 0x0Fu8) << 4u8) | (v2 >> 2u8))
+                out.push_byte(((v2 & 0x03u8) << 6u8) | v3)
+                p = p + 4u64
+            }
+            if p >= n { break }
+        }
+
+        let b: u8 = input[p]
+        let v: u8 = B64_DEC[b.to_u64()]
+        p = p + 1u64
+        if v == 254u8 {
+            continue
+        }
+        if v == 255u8 {
+            fail .InvalidBase64(b)
+        }
+        if v == 64u8 {
+            saw_pad = true
+            quad[qlen] = 64u8
+            qlen = qlen + 1u64
+        } else {
+            if saw_pad {
+                fail .InvalidBase64(b)
+            }
+            quad[qlen] = v
+            qlen = qlen + 1u64
+        }
+
+        if qlen == 4u64 {
+            let a: u8 = quad[0u64]
+            let c: u8 = quad[1u64]
+            let d: u8 = quad[2u64]
+            let e: u8 = quad[3u64]
+            if a == 64u8 || c == 64u8 {
+                fail .InvalidBase64(0x3Du8)
+            }
+            out.push_byte((a << 2u8) | (c >> 4u8))
+            if d == 64u8 {
+                if e != 64u8 {
+                    fail .InvalidBase64(0x3Du8)
+                }
+            } else {
+                out.push_byte(((c & 0x0Fu8) << 4u8) | (d >> 2u8))
+                if e != 64u8 {
+                    out.push_byte(((d & 0x03u8) << 6u8) | e)
+                }
+            }
+            qlen = 0u64
+        }
+    }
+
+    if qlen != 0u64 {
+        if qlen == 1u64 || saw_pad {
+            fail .InvalidArmor("truncated Radix-64 quantum")
+        }
+        let a: u8 = quad[0u64]
+        let c: u8 = quad[1u64]
+        out.push_byte((a << 2u8) | (c >> 4u8))
+        if qlen == 3u64 {
+            let d: u8 = quad[2u64]
+            out.push_byte(((c & 0x0Fu8) << 4u8) | (d >> 2u8))
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `data` as Radix-64 into `out`, wrapping every `line_width` characters (if `> 0`).
+pub fn encode_radix64_into(mut out: std.bytes.Bytes, data: [u8], line_width: u64) {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    let col: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u64 = data[i].to_u64()
+        let b1: u64 = data[i + 1u64].to_u64()
+        let b2: u64 = data[i + 2u64].to_u64()
+        let triple: u64 = (b0 << 16u64) | (b1 << 8u64) | b2
+        let c0: u8 = B64_ENC[(triple >> 18u64) & 63u64]
+        let c1: u8 = B64_ENC[(triple >> 12u64) & 63u64]
+        let c2: u8 = B64_ENC[(triple >> 6u64) & 63u64]
+        let c3: u8 = B64_ENC[triple & 63u64]
+        if line_width == 0u64 || col + 4u64 <= line_width {
+            out.push_byte(c0)
+            out.push_byte(c1)
+            out.push_byte(c2)
+            out.push_byte(c3)
+            col = col + 4u64
+            if line_width > 0u64 && col == line_width {
+                out.push_byte(0x0Au8)
+                col = 0u64
+            }
+        } else {
+            let chunk: [u8; 4] = [c0, c1, c2, c3]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                out.push_byte(chunk[k])
+                col = col + 1u64
+                if col == line_width {
+                    out.push_byte(0x0Au8)
+                    col = 0u64
+                }
+                k = k + 1u64
+            }
+        }
+        i = i + 3u64
+    }
+    let rem: u64 = n - i
+    if rem > 0u64 {
+        let b0: u64 = data[i].to_u64()
+        let b1: u64 = if rem == 2u64 { data[i + 1u64].to_u64() } else { 0u64 }
+        let c0: u8 = B64_ENC[(b0 >> 2u64) & 63u64]
+        let c1: u8 = B64_ENC[((b0 & 3u64) << 4u64) | ((b1 >> 4u64) & 15u64)]
+        let c2: u8 = if rem == 2u64 { B64_ENC[(b1 & 15u64) << 2u64] } else { 0x3Du8 }
+        let c3: u8 = 0x3Du8
+        let chunk: [u8; 4] = [c0, c1, c2, c3]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            out.push_byte(chunk[k])
+            col = col + 1u64
+            if line_width > 0u64 && col == line_width {
+                out.push_byte(0x0Au8)
+                col = 0u64
+            }
+            k = k + 1u64
+        }
+    }
+    if line_width > 0u64 && col > 0u64 {
+        out.push_byte(0x0Au8)
+    }
+}
+
+/// Decodes one ASCII Armor block starting at or after `start`.
+/// Verifies the CRC-24 checksum when `=XXXX` is present.
+/// Returns `(block, next_offset)`.
+pub fn decode_armor_at(input: [u8], start: u64) -> (ArmorBlock, u64) fails { Error } {
+    let n: u64 = input.len()
+    let begin_prefix: [u8] = "-----BEGIN "
+    let end_prefix: [u8] = "-----END "
+    let five_dashes: [u8] = "-----"
+
+    // 1. Scan lines until `-----BEGIN <TYPE>-----`.
+    let pos: u64 = start
+    let found_begin: bool = false
+    let block_type: ArmorType = .Message
+    while pos < n {
+        let (line_end, next_pos) = find_line_end(input, pos)
+        let trimmed_end: u64 = trim_trailing_ws(input, pos, line_end)
+        if trimmed_end >= pos + 16u64
+            && starts_with_bytes(input, pos, begin_prefix)
+            && starts_with_bytes(input, trimmed_end - 5u64, five_dashes)
+        {
+            let label: [u8] = input[(pos + 11u64)..(trimmed_end - 5u64)]
+            block_type = parse_armor_type(label)?
+            pos = next_pos
+            found_begin = true
+            break
+        }
+        pos = next_pos
+    }
+    if !found_begin {
+        fail .InvalidArmor("missing -----BEGIN header line")
+    }
+
+    // 2. Parse Armor Headers until the mandatory blank (whitespace-only) separator line.
+    let headers: Vec<ArmorHeader> = Vec.new<ArmorHeader>()
+    let found_blank: bool = false
+    while pos < n {
+        let (line_end, next_pos) = find_line_end(input, pos)
+        let trimmed_end: u64 = trim_trailing_ws(input, pos, line_end)
+        if trimmed_end == pos {
+            pos = next_pos
+            found_blank = true
+            break
+        }
+        // Locate `:` separator.
+        let colon: u64 = trimmed_end
+        let k: u64 = pos
+        while k < trimmed_end {
+            if input[k] == 0x3Au8 {
+                colon = k
+                break
+            }
+            k = k + 1u64
+        }
+        if colon == trimmed_end {
+            fail .InvalidArmor("malformed armor header line (missing ':')")
+        }
+        let val_start: u64 = colon + 1u64
+        if val_start < trimmed_end && input[val_start] == 0x20u8 {
+            val_start = val_start + 1u64
+        }
+        let key_s: str = try {
+            std.text.from_utf8_slice(input[pos..colon])?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        let val_s: str = try {
+            std.text.from_utf8_slice(input[val_start..trimmed_end])?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        headers.push(ArmorHeader { key: key_s, value: val_s })
+        pos = next_pos
+    }
+    if !found_blank {
+        fail .InvalidArmor("missing blank line after armor headers")
+    }
+
+    // 3. Scan body until optional `=XXXX` CRC-24 line and `-----END <TYPE>-----` footer.
+    let body_start: u64 = pos
+    let body_end: u64 = pos
+    let checksum: Option<u32> = .None
+    let found_end: bool = false
+
+    while pos < n {
+        let (line_end, next_pos) = find_line_end(input, pos)
+        let trimmed_end: u64 = trim_trailing_ws(input, pos, line_end)
+        let line_len: u64 = trimmed_end - pos
+        if line_len >= 14u64
+            && starts_with_bytes(input, pos, end_prefix)
+            && starts_with_bytes(input, trimmed_end - 5u64, five_dashes)
+        {
+            if checksum is .None {
+                body_end = pos
+            }
+            let end_label: [u8] = input[(pos + 9u64)..(trimmed_end - 5u64)]
+            let end_type: ArmorType = parse_armor_type(end_label)?
+            if end_type != block_type {
+                fail .InvalidArmor("armor footer type does not match header type")
+            }
+            pos = next_pos
+            found_end = true
+            break
+        }
+        if line_len == 5u64 && input[pos] == 0x3Du8 {
+            if checksum is .Some(_) {
+                fail .InvalidArmor("duplicate CRC-24 checksum line")
+            }
+            body_end = pos
+            let parsed_crc: u32 = decode_crc24_radix64(input[(pos + 1u64)..trimmed_end])?
+            checksum = .Some(parsed_crc)
+            pos = next_pos
+            continue
+        }
+        if checksum is .Some(_) && line_len > 0u64 {
+            fail .InvalidArmor("unexpected data between CRC-24 line and footer")
+        }
+        pos = next_pos
+    }
+
+    if !found_end {
+        fail .InvalidArmor("missing -----END footer line")
+    }
+
+    let body: Vec<u8> = decode_radix64(input[body_start..body_end])?
+    let computed: u32 = crc24(body.view_of())
+    match checksum {
+        .Some(expected) => {
+            if expected != computed {
+                fail .CrcMismatch(expected, computed)
+            }
+        },
+        .None => (),
+    }
+
+    (ArmorBlock {
+        block_type: block_type,
+        headers: move headers,
+        body: move body,
+        checksum: checksum,
+        computed_crc24: computed,
+    }, pos)
+}
+
+/// Decodes the first ASCII Armor block from `input`.
+pub fn decode_armor(input: [u8]) -> ArmorBlock fails { Error } {
+    let (block, _) = decode_armor_at(input, 0u64)?
+    block
+}
+
+/// Decodes the first ASCII Armor block from `input` and requires a valid `=XXXX` CRC-24 line.
+pub fn decode_armor_strict(input: [u8]) -> ArmorBlock fails { Error } {
+    let block: ArmorBlock = decode_armor(input)?
+    if block.checksum is .None {
+        fail .InvalidArmor("missing required CRC-24 checksum line")
+    }
+    block
+}
+
+/// Decodes every ASCII Armor block found sequentially in `input`.
+pub fn decode_all_armor(input: [u8]) -> Vec<ArmorBlock> fails { Error } {
+    let blocks: Vec<ArmorBlock> = Vec.new<ArmorBlock>()
+    let pos: u64 = 0u64
+    let n: u64 = input.len()
+    while pos < n {
+        // Skip blank/trailing whitespace before checking for another block.
+        let p: u64 = pos
+        while p < n && (input[p] == 0x20u8 || input[p] == 0x09u8 || input[p] == 0x0Au8 || input[p] == 0x0Du8) {
+            p = p + 1u64
+        }
+        if p >= n { break }
+        let (block, next_pos) = decode_armor_at(input, p)?
+        blocks.push(move block)
+        pos = next_pos
+    }
+    blocks
+}
+
+/// Encodes binary OpenPGP packets as RFC 9580 §6 ASCII Armor.
+/// `line_width`: column wrap width (defaults to `64` when `0`; common values: `64` or `76`).
+/// `include_crc`: whether to emit the `=XXXX` Radix-64 CRC-24 line.
+pub fn encode_armor(
+    block_type: ArmorType,
+    headers: [ArmorHeader],
+    data: [u8],
+    line_width: u64,
+    include_crc: bool,
+) -> str {
+    let width: u64 = if line_width == 0u64 { 64u64 } else { line_width }
+    let label: str = block_type.label()
+    let est_cap: u64 = ((data.len() * 4u64) / 3u64) + (data.len() / 40u64) + 128u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_cap)
+
+    out.push_str("-----BEGIN ")
+    out.push_str(label)
+    out.push_str("-----\n")
+
+    let hi: u64 = 0u64
+    while hi < headers.len() {
+        out.push_str(headers[hi].key)
+        out.push_str(": ")
+        out.push_str(headers[hi].value)
+        out.push_byte(0x0Au8)
+        hi = hi + 1u64
+    }
+    out.push_byte(0x0Au8)
+
+    encode_radix64_into(mut out, data, width)
+
+    if include_crc {
+        let c: u32 = crc24(data)
+        out.push_byte(0x3Du8)
+        out.push_byte(B64_ENC[((c >> 18u32) & 63u32).to_u64()])
+        out.push_byte(B64_ENC[((c >> 12u32) & 63u32).to_u64()])
+        out.push_byte(B64_ENC[((c >> 6u32) & 63u32).to_u64()])
+        out.push_byte(B64_ENC[(c & 63u32).to_u64()])
+        out.push_byte(0x0Au8)
+    }
+
+    out.push_str("-----END ")
+    out.push_str(label)
+    out.push_str("-----\n")
+
+    out.to_str() ?? ""
+}

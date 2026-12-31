@@ -1,0 +1,728 @@
+namespace openpgp_wire;
+
+/// Raw framed packet with header and reassembled body bytes.
+@derive(std.Eq, std.Show)
+pub struct RawPacket {
+    pub header: PacketHeader,
+    pub body: Vec<u8>,
+}
+
+/// Public-Key Encrypted Session Key Packet (Tag 1, v3 & v6).
+@derive(std.Eq, std.Show)
+pub enum PkeskPacket {
+    V3 { key_id: KeyId, pub_alg: PublicKeyAlgorithm, encrypted_key: Vec<u8> },
+    V6 { fingerprint: Option<Fingerprint>, pub_alg: PublicKeyAlgorithm, encrypted_key: Vec<u8> },
+}
+
+/// Symmetric-Key Encrypted Session Key Packet (Tag 3, v4 & v6).
+@derive(std.Eq, std.Show)
+pub enum SkeskPacket {
+    V4 { cipher: SymmetricAlgorithm, s2k: S2kSpecifier, encrypted_key: Vec<u8> },
+    V6 { cipher: SymmetricAlgorithm, aead: AeadAlgorithm, s2k: S2kSpecifier, iv: Vec<u8>, encrypted_key: Vec<u8> },
+}
+
+/// One-Pass Signature Packet (Tag 4, v3 & v6).
+@derive(std.Eq, std.Show)
+pub enum OnePassSignaturePacket {
+    V3 { sig_type: SignatureType, hash_alg: HashAlgorithm, pub_alg: PublicKeyAlgorithm, key_id: KeyId, nested: bool },
+    V6 { sig_type: SignatureType, hash_alg: HashAlgorithm, pub_alg: PublicKeyAlgorithm, salt: Vec<u8>, fingerprint: [u8; 32], nested: bool },
+}
+
+/// Compressed Data Packet (Tag 8).
+@derive(std.Eq, std.Show)
+pub struct CompressedDataPacket {
+    pub algorithm: CompressionAlgorithm,
+    pub data: Vec<u8>,
+}
+
+/// Symmetrically Encrypted Data Packet (Tag 9).
+@derive(std.Eq, std.Show)
+pub struct SymEncryptedDataPacket {
+    pub data: Vec<u8>,
+}
+
+/// Literal Data Packet (Tag 11).
+@derive(std.Eq, std.Show)
+pub struct LiteralDataPacket {
+    pub format: LiteralFormat,
+    pub filename: Vec<u8>,
+    pub date: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn LiteralDataPacket.filename_str(lit: LiteralDataPacket) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(lit.filename.view_of())?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+}
+
+/// Trust Packet (Tag 12).
+@derive(std.Eq, std.Show)
+pub struct TrustPacket {
+    pub data: Vec<u8>,
+}
+
+/// User ID Packet (Tag 13).
+@derive(std.Eq, std.Show)
+pub struct UserIdPacket {
+    pub raw: Vec<u8>,
+}
+
+pub fn UserIdPacket.as_str(uid: UserIdPacket) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(uid.raw.view_of())?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+}
+
+/// One subpacket inside a User Attribute Packet (Tag 17).
+@derive(std.Eq, std.Show)
+pub struct UserAttributeSubpacket {
+    pub subpacket_type: u8,
+    pub data: Vec<u8>,
+}
+
+/// User Attribute Packet (Tag 17).
+@derive(std.Eq, std.Show)
+pub struct UserAttributePacket {
+    pub subpackets: Vec<UserAttributeSubpacket>,
+}
+
+/// Symmetrically Encrypted and Integrity Protected Data Packet (Tag 18, v1 & v2).
+@derive(std.Eq, std.Show)
+pub enum SeipdPacket {
+    V1 { data: Vec<u8> },
+    V2 { cipher: SymmetricAlgorithm, aead: AeadAlgorithm, chunk_size_byte: u8, salt: [u8; 32], data: Vec<u8> },
+}
+
+/// Modification Detection Code Packet (Tag 19, always 20-byte SHA-1 digest).
+@derive(Copy, std.Eq, std.Show)
+pub struct MdcPacket {
+    pub digest: [u8; 20],
+}
+
+/// Padding Packet (Tag 21).
+@derive(std.Eq, std.Show)
+pub struct PaddingPacket {
+    pub data: Vec<u8>,
+}
+
+/// Unrecognized or private/experimental packet.
+@derive(std.Eq, std.Show)
+pub struct UnknownPacket {
+    pub tag: PacketTag,
+    pub data: Vec<u8>,
+}
+
+/// Structured OpenPGP Packet (RFC 4880 & RFC 9580).
+@derive(std.Eq, std.Show)
+pub enum Packet {
+    Pkesk(PkeskPacket),
+    Signature(SignaturePacket),
+    Skesk(SkeskPacket),
+    OnePassSignature(OnePassSignaturePacket),
+    SecretKey(SecretKeyPacket),
+    PublicKey(PublicKeyPacket),
+    SecretSubkey(SecretKeyPacket),
+    CompressedData(CompressedDataPacket),
+    SymEncryptedData(SymEncryptedDataPacket),
+    Marker,
+    LiteralData(LiteralDataPacket),
+    Trust(TrustPacket),
+    UserId(UserIdPacket),
+    PublicSubkey(PublicKeyPacket),
+    UserAttribute(UserAttributePacket),
+    Seipd(SeipdPacket),
+    Mdc(MdcPacket),
+    Padding(PaddingPacket),
+    Unknown(UnknownPacket),
+}
+
+pub fn Packet.tag(pkt: Packet) -> PacketTag {
+    match pkt {
+        .Pkesk(_) => .Pkesk,
+        .Signature(_) => .Signature,
+        .Skesk(_) => .Skesk,
+        .OnePassSignature(_) => .OnePassSignature,
+        .SecretKey(_) => .SecretKey,
+        .PublicKey(_) => .PublicKey,
+        .SecretSubkey(_) => .SecretSubkey,
+        .CompressedData(_) => .CompressedData,
+        .SymEncryptedData(_) => .SymEncryptedData,
+        .Marker => .Marker,
+        .LiteralData(_) => .LiteralData,
+        .Trust(_) => .Trust,
+        .UserId(_) => .UserId,
+        .PublicSubkey(_) => .PublicSubkey,
+        .UserAttribute(_) => .UserAttribute,
+        .Seipd(_) => .Seipd,
+        .Mdc(_) => .Mdc,
+        .Padding(_) => .Padding,
+        .Unknown(u) => u.tag,
+    }
+}
+
+/// Decodes a New-format length octet sequence starting at `buf[pos..]`.
+priv fn decode_new_length(buf: [u8], pos: u64) -> (PacketLength, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n { fail .UnexpectedEof }
+    let first: u8 = buf[pos]
+    if first < 192u8 {
+        return (.Fixed(first.to_u32()), pos + 1u64)
+    }
+    if first <= 223u8 {
+        if pos + 2u64 > n { fail .UnexpectedEof }
+        let second: u32 = buf[pos + 1u64].to_u32()
+        let len: u32 = ((first.to_u32() - 192u32) << 8u32) + second + 192u32
+        return (.Fixed(len), pos + 2u64)
+    }
+    if first <= 254u8 {
+        let exp: u32 = (first & 0x1Fu8).to_u32()
+        if exp > 30u32 { fail .InvalidPartialLength(first) }
+        return (.Partial(1u32 << exp), pos + 1u64)
+    }
+    // 255: 5-octet length
+    if pos + 5u64 > n { fail .UnexpectedEof }
+    let len: u32 = std.bytes.load_u32_be(buf, pos + 1u64)
+    (.Fixed(len), pos + 5u64)
+}
+
+/// Decodes an OpenPGP packet header (Old or New format) at `buf[pos..]`.
+pub fn decode_packet_header(buf: [u8], pos: u64) -> (PacketHeader, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n { fail .UnexpectedEof }
+    let ctb: u8 = buf[pos]
+    if (ctb & 0x80u8) == 0u8 {
+        fail .InvalidHeader(ctb)
+    }
+    if (ctb & 0x40u8) != 0u8 {
+        // New-format packet header: bit 7 = 1, bit 6 = 1, bits 5..0 = tag
+        let raw_tag: u8 = ctb & 0x3Fu8
+        if raw_tag == 0u8 { fail .InvalidTag(raw_tag) }
+        let tag: PacketTag = PacketTag.from_u8(raw_tag)
+        let (length, next_pos) = decode_new_length(buf, pos + 1u64)?
+        return (PacketHeader { format: .New, tag: tag, length: length }, next_pos)
+    }
+    // Old-format packet header: bit 7 = 1, bit 6 = 0, bits 5..2 = tag, bits 1..0 = length type
+    let raw_tag: u8 = (ctb >> 2u8) & 0x0Fu8
+    if raw_tag == 0u8 { fail .InvalidTag(raw_tag) }
+    let tag: PacketTag = PacketTag.from_u8(raw_tag)
+    let lt: u8 = ctb & 0x03u8
+    let p: u64 = pos + 1u64
+    if lt == 0u8 {
+        if p + 1u64 > n { fail .UnexpectedEof }
+        return (PacketHeader { format: .Old, tag: tag, length: .Fixed(buf[p].to_u32()) }, p + 1u64)
+    }
+    if lt == 1u8 {
+        if p + 2u64 > n { fail .UnexpectedEof }
+        let len: u32 = std.bytes.load_u16_be(buf, p).to_u32()
+        return (PacketHeader { format: .Old, tag: tag, length: .Fixed(len) }, p + 2u64)
+    }
+    if lt == 2u8 {
+        if p + 4u64 > n { fail .UnexpectedEof }
+        let len: u32 = std.bytes.load_u32_be(buf, p)
+        return (PacketHeader { format: .Old, tag: tag, length: .Fixed(len) }, p + 4u64)
+    }
+    (PacketHeader { format: .Old, tag: tag, length: .Indeterminate }, p)
+}
+
+/// Encodes a fixed-length packet header into `out` in either Old or New format.
+pub fn encode_packet_header(mut out: std.bytes.Bytes, format: PacketFormat, tag: PacketTag, body_len: u32) fails { Error } {
+    let raw_tag: u8 = tag.to_u8()
+    if raw_tag == 0u8 || raw_tag > 63u8 { fail .InvalidTag(raw_tag) }
+    match format {
+        .Old => {
+            if raw_tag > 15u8 { fail .InvalidTag(raw_tag) }
+            if body_len < 256u32 {
+                out.push_byte(0x80u8 | (raw_tag << 2u8))
+                out.push_byte(body_len.to_u8())
+            } else if body_len < 65536u32 {
+                out.push_byte(0x81u8 | (raw_tag << 2u8))
+                out.push_u16_be(body_len.to_u16())
+            } else {
+                out.push_byte(0x82u8 | (raw_tag << 2u8))
+                out.push_u32_be(body_len)
+            }
+        },
+        .New => {
+            out.push_byte(0xC0u8 | raw_tag)
+            if body_len < 192u32 {
+                out.push_byte(body_len.to_u8())
+            } else if body_len < 8384u32 {
+                let adj: u32 = body_len - 192u32
+                out.push_byte(((adj >> 8u32) + 192u32).to_u8())
+                out.push_byte((adj & 0xFFu32).to_u8())
+            } else {
+                out.push_byte(255u8)
+                out.push_u32_be(body_len)
+            }
+        },
+    }
+}
+
+/// Reassembles a New-format Partial Body Length packet starting after the first partial length byte.
+/// RFC 9580 §4.2.1.4: first partial chunk MUST be at least 512 bytes; stream ends with a Fixed chunk.
+priv fn reassemble_partial_body(buf: [u8], pos: u64, first_len: u32) -> (Vec<u8>, u64) fails { Error } {
+    if first_len < 512u32 {
+        fail .InvalidPartialLength(0u8)
+    }
+    let n: u64 = buf.len()
+    let p: u64 = pos
+    let chunk_len: u64 = first_len.to_u64()
+    if p + chunk_len > n { fail .UnexpectedEof }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk_len + 512u64)
+    out.push_bytes(buf[p..(p + chunk_len)])
+    p = p + chunk_len
+
+    let chunks: u64 = 1u64
+    while true {
+        if chunks > 65536u64 { fail .InvalidLength }
+        let (next_len, p_after_len) = decode_new_length(buf, p)?
+        p = p_after_len
+        match next_len {
+            .Partial(cl) => {
+                let cl64: u64 = cl.to_u64()
+                if p + cl64 > n { fail .UnexpectedEof }
+                out.push_bytes(buf[p..(p + cl64)])
+                p = p + cl64
+                chunks = chunks + 1u64
+            },
+            .Fixed(fl) => {
+                let fl64: u64 = fl.to_u64()
+                if p + fl64 > n { fail .UnexpectedEof }
+                out.push_bytes(buf[p..(p + fl64)])
+                p = p + fl64
+                break
+            },
+            .Indeterminate => fail .InvalidLength,
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), p)
+}
+
+/// Reads a single raw packet (reassembling Partial Body Length streams if needed).
+pub fn read_raw_packet(buf: [u8], pos: u64) -> (RawPacket, u64) fails { Error } {
+    let (hdr, p) = decode_packet_header(buf, pos)?
+    let n: u64 = buf.len()
+    match hdr.length {
+        .Fixed(len) => {
+            let l64: u64 = len.to_u64()
+            if p + l64 > n { fail .UnexpectedEof }
+            let body: Vec<u8> = copy_slice_to_vec(buf[p..(p + l64)])
+            (RawPacket { header: hdr, body: move body }, p + l64)
+        },
+        .Indeterminate => {
+            let body: Vec<u8> = copy_slice_to_vec(buf[p..n])
+            (RawPacket { header: hdr, body: move body }, n)
+        },
+        .Partial(first_len) => {
+            let (body, next_p) = reassemble_partial_body(buf, p, first_len)?
+            (RawPacket { header: hdr, body: move body }, next_p)
+        },
+    }
+}
+
+priv fn decode_pkesk_body(body: [u8]) -> PkeskPacket fails { Error } {
+    let n: u64 = body.len()
+    if n < 2u64 { fail .UnexpectedEof }
+    let ver: u8 = body[0u64]
+    if ver == 3u8 {
+        if n < 10u64 { fail .UnexpectedEof }
+        let (kid_arr, _) = read_fixed_8(body, 1u64)?
+        let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[9u64])
+        let enc: Vec<u8> = copy_slice_to_vec(body[10u64..n])
+        return .V3 { key_id: KeyId { bytes: kid_arr }, pub_alg: alg, encrypted_key: move enc }
+    }
+    if ver == 6u8 {
+        let fp_info_len: u64 = body[1u64].to_u64()
+        let p: u64 = 2u64
+        let fp_opt: Option<Fingerprint> = if fp_info_len == 0u64 {
+            .None
+        } else {
+            if p + fp_info_len > n { fail .UnexpectedEof }
+            let fp: Fingerprint = decode_fingerprint_subpacket(body[p..(p + fp_info_len)])?
+            p = p + fp_info_len
+            .Some(move fp)
+        }
+        if p >= n { fail .UnexpectedEof }
+        let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[p])
+        let enc: Vec<u8> = copy_slice_to_vec(body[(p + 1u64)..n])
+        return .V6 { fingerprint: move fp_opt, pub_alg: alg, encrypted_key: move enc }
+    }
+    fail .InvalidVersion(ver)
+}
+
+priv fn encode_pkesk_body(mut out: std.bytes.Bytes, pkt: PkeskPacket) fails { Error } {
+    match pkt {
+        .V3 { key_id, pub_alg, encrypted_key } => {
+            out.push_byte(3u8)
+            out.push_bytes(key_id.bytes)
+            out.push_byte(pub_alg.to_u8())
+            out.push_bytes(encrypted_key.view_of())
+        },
+        .V6 { fingerprint, pub_alg, encrypted_key } => {
+            out.push_byte(6u8)
+            match fingerprint {
+                .None => out.push_byte(0u8),
+                .Some(fp) => {
+                    let info_len: u64 = 1u64 + fp.len()
+                    if info_len > 255u64 { fail .InvalidLength }
+                    out.push_byte(info_len.to_u8())
+                    out.push_byte(fp.version())
+                    match fp {
+                        .V4(arr) => out.push_bytes(arr),
+                        .V6(arr) => out.push_bytes(arr),
+                        .Other(_, bs) => out.push_bytes(bs.view_of()),
+                    }
+                },
+            }
+            out.push_byte(pub_alg.to_u8())
+            out.push_bytes(encrypted_key.view_of())
+        },
+    }
+}
+
+priv fn decode_skesk_body(body: [u8]) -> SkeskPacket fails { Error } {
+    let n: u64 = body.len()
+    if n < 3u64 { fail .UnexpectedEof }
+    let ver: u8 = body[0u64]
+    if ver == 4u8 {
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(body[1u64])
+        let (s2k, p) = decode_s2k(body, 2u64)?
+        let enc: Vec<u8> = copy_slice_to_vec(body[p..n])
+        return .V4 { cipher: cipher, s2k: move s2k, encrypted_key: move enc }
+    }
+    if ver == 6u8 {
+        if n < 5u64 { fail .UnexpectedEof }
+        let params_len: u64 = body[1u64].to_u64()
+        let params_end: u64 = 2u64 + params_len
+        if params_len < 3u64 || params_end > n {
+            fail .InvalidPacketBody("invalid v6 SKESK parameter length")
+        }
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(body[2u64])
+        let aead: AeadAlgorithm = AeadAlgorithm.from_u8(body[3u64])
+        let s2k_len: u64 = body[4u64].to_u64()
+        let s2k_start: u64 = 5u64
+        let s2k_end: u64 = s2k_start + s2k_len
+        if s2k_end > params_end { fail .InvalidPacketBody("v6 SKESK S2K length exceeds parameter block") }
+        let (s2k, p_after_s2k) = decode_s2k(body[0u64..s2k_end], s2k_start)?
+        if p_after_s2k != s2k_end { fail .InvalidPacketBody("v6 SKESK S2K length mismatch") }
+        let iv: Vec<u8> = copy_slice_to_vec(body[s2k_end..params_end])
+        let enc: Vec<u8> = copy_slice_to_vec(body[params_end..n])
+        return .V6 { cipher: cipher, aead: aead, s2k: move s2k, iv: move iv, encrypted_key: move enc }
+    }
+    fail .InvalidVersion(ver)
+}
+
+priv fn encode_skesk_body(mut out: std.bytes.Bytes, pkt: SkeskPacket) fails { Error } {
+    match pkt {
+        .V4 { cipher, s2k, encrypted_key } => {
+            out.push_byte(4u8)
+            out.push_byte(cipher.to_u8())
+            encode_s2k(mut out, s2k)
+            out.push_bytes(encrypted_key.view_of())
+        },
+        .V6 { cipher, aead, s2k, iv, encrypted_key } => {
+            let s2k_len: u64 = s2k.wire_len()
+            let params_len: u64 = 3u64 + s2k_len + iv.len()
+            if s2k_len > 255u64 || params_len > 255u64 { fail .InvalidLength }
+            out.push_byte(6u8)
+            out.push_byte(params_len.to_u8())
+            out.push_byte(cipher.to_u8())
+            out.push_byte(aead.to_u8())
+            out.push_byte(s2k_len.to_u8())
+            encode_s2k(mut out, s2k)
+            out.push_bytes(iv.view_of())
+            out.push_bytes(encrypted_key.view_of())
+        },
+    }
+}
+
+priv fn decode_ops_body(body: [u8]) -> OnePassSignaturePacket fails { Error } {
+    let n: u64 = body.len()
+    if n < 5u64 { fail .UnexpectedEof }
+    let ver: u8 = body[0u64]
+    let sig_type: SignatureType = SignatureType.from_u8(body[1u64])
+    let hash_alg: HashAlgorithm = HashAlgorithm.from_u8(body[2u64])
+    let pub_alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[3u64])
+    if ver == 3u8 {
+        if n != 13u64 { fail .InvalidPacketBody("v3 One-Pass Signature must be 13 bytes") }
+        let (kid_arr, _) = read_fixed_8(body, 4u64)?
+        let last: u8 = body[12u64]
+        return .V3 {
+            sig_type: sig_type,
+            hash_alg: hash_alg,
+            pub_alg: pub_alg,
+            key_id: KeyId { bytes: kid_arr },
+            nested: last == 0u8,
+        }
+    }
+    if ver == 6u8 {
+        let salt_len: u64 = body[4u64].to_u64()
+        let expected_len: u64 = 5u64 + salt_len + 32u64 + 1u64
+        if n != expected_len { fail .InvalidPacketBody("v6 One-Pass Signature length mismatch") }
+        let salt: Vec<u8> = copy_slice_to_vec(body[5u64..(5u64 + salt_len)])
+        let (fp, p_last) = read_fixed_32(body, 5u64 + salt_len)?
+        let last: u8 = body[p_last]
+        return .V6 {
+            sig_type: sig_type,
+            hash_alg: hash_alg,
+            pub_alg: pub_alg,
+            salt: move salt,
+            fingerprint: fp,
+            nested: last == 0u8,
+        }
+    }
+    fail .InvalidVersion(ver)
+}
+
+priv fn encode_ops_body(mut out: std.bytes.Bytes, ops: OnePassSignaturePacket) fails { Error } {
+    match ops {
+        .V3 { sig_type, hash_alg, pub_alg, key_id, nested } => {
+            out.push_byte(3u8)
+            out.push_byte(sig_type.to_u8())
+            out.push_byte(hash_alg.to_u8())
+            out.push_byte(pub_alg.to_u8())
+            out.push_bytes(key_id.bytes)
+            out.push_byte(if nested { 0u8 } else { 1u8 })
+        },
+        .V6 { sig_type, hash_alg, pub_alg, salt, fingerprint, nested } => {
+            if salt.len() > 255u64 { fail .InvalidLength }
+            out.push_byte(6u8)
+            out.push_byte(sig_type.to_u8())
+            out.push_byte(hash_alg.to_u8())
+            out.push_byte(pub_alg.to_u8())
+            out.push_byte(salt.len().to_u8())
+            out.push_bytes(salt.view_of())
+            out.push_bytes(fingerprint)
+            out.push_byte(if nested { 0u8 } else { 1u8 })
+        },
+    }
+}
+
+priv fn decode_literal_data_body(body: [u8]) -> LiteralDataPacket fails { Error } {
+    let n: u64 = body.len()
+    if n < 6u64 { fail .UnexpectedEof }
+    let fmt: LiteralFormat = LiteralFormat.from_u8(body[0u64])
+    let name_len: u64 = body[1u64].to_u64()
+    if 2u64 + name_len + 4u64 > n { fail .UnexpectedEof }
+    let filename: Vec<u8> = copy_slice_to_vec(body[2u64..(2u64 + name_len)])
+    let date: u32 = std.bytes.load_u32_be(body, 2u64 + name_len)
+    let data: Vec<u8> = copy_slice_to_vec(body[(6u64 + name_len)..n])
+    LiteralDataPacket { format: fmt, filename: move filename, date: date, data: move data }
+}
+
+priv fn encode_literal_data_body(mut out: std.bytes.Bytes, lit: LiteralDataPacket) fails { Error } {
+    if lit.filename.len() > 255u64 { fail .InvalidLength }
+    out.push_byte(lit.format.to_u8())
+    out.push_byte(lit.filename.len().to_u8())
+    out.push_bytes(lit.filename.view_of())
+    out.push_u32_be(lit.date)
+    out.push_bytes(lit.data.view_of())
+}
+
+priv fn decode_user_attribute_body(body: [u8]) -> UserAttributePacket fails { Error } {
+    let n: u64 = body.len()
+    let subs: Vec<UserAttributeSubpacket> = Vec.new<UserAttributeSubpacket>()
+    let pos: u64 = 0u64
+    while pos < n {
+        let (sp_len, p1) = decode_subpacket_len(body, pos)?
+        if sp_len == 0u64 || p1 + sp_len > n { fail .InvalidPacketBody("invalid User Attribute subpacket") }
+        let sp_type: u8 = body[p1]
+        let data: Vec<u8> = copy_slice_to_vec(body[(p1 + 1u64)..(p1 + sp_len)])
+        subs.push(UserAttributeSubpacket { subpacket_type: sp_type, data: move data })
+        pos = p1 + sp_len
+    }
+    UserAttributePacket { subpackets: move subs }
+}
+
+priv fn encode_user_attribute_body(mut out: std.bytes.Bytes, ua: UserAttributePacket) fails { Error } {
+    let i: u64 = 0u64
+    while i < ua.subpackets.len() {
+        let sp_len: u64 = 1u64 + ua.subpackets[i].data.len()
+        encode_subpacket_len(mut out, sp_len)?
+        out.push_byte(ua.subpackets[i].subpacket_type)
+        out.push_bytes(ua.subpackets[i].data.view_of())
+        i = i + 1u64
+    }
+}
+
+priv fn decode_seipd_body(body: [u8]) -> SeipdPacket fails { Error } {
+    let n: u64 = body.len()
+    if n < 1u64 { fail .UnexpectedEof }
+    let ver: u8 = body[0u64]
+    if ver == 1u8 {
+        return .V1 { data: copy_slice_to_vec(body[1u64..n]) }
+    }
+    if ver == 2u8 {
+        if n < 36u64 { fail .UnexpectedEof }
+        let cipher: SymmetricAlgorithm = SymmetricAlgorithm.from_u8(body[1u64])
+        let aead: AeadAlgorithm = AeadAlgorithm.from_u8(body[2u64])
+        let chunk_byte: u8 = body[3u64]
+        if chunk_byte > 16u8 { fail .InvalidPacketBody("invalid SEIPD v2 chunk size exponent") }
+        let (salt, p_data) = read_fixed_32(body, 4u64)?
+        return .V2 {
+            cipher: cipher,
+            aead: aead,
+            chunk_size_byte: chunk_byte,
+            salt: salt,
+            data: copy_slice_to_vec(body[p_data..n]),
+        }
+    }
+    fail .InvalidVersion(ver)
+}
+
+priv fn encode_seipd_body(mut out: std.bytes.Bytes, pkt: SeipdPacket) {
+    match pkt {
+        .V1 { data } => {
+            out.push_byte(1u8)
+            out.push_bytes(data.view_of())
+        },
+        .V2 { cipher, aead, chunk_size_byte, salt, data } => {
+            out.push_byte(2u8)
+            out.push_byte(cipher.to_u8())
+            out.push_byte(aead.to_u8())
+            out.push_byte(chunk_size_byte)
+            out.push_bytes(salt)
+            out.push_bytes(data.view_of())
+        },
+    }
+}
+
+/// Decodes a packet body slice given its `PacketTag`.
+pub fn decode_packet_body(tag: PacketTag, body: [u8]) -> Packet fails { Error } {
+    match tag {
+        .Pkesk => .Pkesk(decode_pkesk_body(body)?),
+        .Signature => .Signature(decode_signature_body(body)?),
+        .Skesk => .Skesk(decode_skesk_body(body)?),
+        .OnePassSignature => .OnePassSignature(decode_ops_body(body)?),
+        .SecretKey => .SecretKey(decode_secret_key_body(body, false)?),
+        .PublicKey => .PublicKey(decode_public_key_body(body, false)?),
+        .SecretSubkey => .SecretSubkey(decode_secret_key_body(body, true)?),
+        .CompressedData => {
+            if body.is_empty() { fail .UnexpectedEof }
+            let alg: CompressionAlgorithm = CompressionAlgorithm.from_u8(body[0u64])
+            .CompressedData(CompressedDataPacket { algorithm: alg, data: copy_slice_to_vec(body[1u64..body.len()]) })
+        },
+        .SymEncryptedData => .SymEncryptedData(SymEncryptedDataPacket { data: copy_slice_to_vec(body) }),
+        .Marker => {
+            if body.len() != 3u64 || body[0u64] != 0x50u8 || body[1u64] != 0x47u8 || body[2u64] != 0x50u8 {
+                fail .InvalidPacketBody("Marker packet must contain literal ASCII 'PGP'")
+            }
+            .Marker
+        },
+        .LiteralData => .LiteralData(decode_literal_data_body(body)?),
+        .Trust => .Trust(TrustPacket { data: copy_slice_to_vec(body) }),
+        .UserId => .UserId(UserIdPacket { raw: copy_slice_to_vec(body) }),
+        .PublicSubkey => .PublicSubkey(decode_public_key_body(body, true)?),
+        .UserAttribute => .UserAttribute(decode_user_attribute_body(body)?),
+        .Seipd => .Seipd(decode_seipd_body(body)?),
+        .Mdc => {
+            if body.len() != 20u64 { fail .InvalidPacketBody("MDC packet must be exactly 20 bytes") }
+            let arr: [u8; 20] = [0u8; 20]
+            let i: u64 = 0u64
+            while i < 20u64 {
+                arr[i] = body[i]
+                i = i + 1u64
+            }
+            .Mdc(MdcPacket { digest: arr })
+        },
+        .Padding => .Padding(PaddingPacket { data: copy_slice_to_vec(body) }),
+        other => .Unknown(UnknownPacket { tag: other, data: copy_slice_to_vec(body) }),
+    }
+}
+
+/// Parses one structured OpenPGP packet from `buf[pos..]` with zero-copy slicing for fixed/indeterminate packets.
+/// Returns `(packet, next_pos)`.
+pub fn parse_packet(buf: [u8], pos: u64) -> (Packet, u64) fails { Error } {
+    let (hdr, p) = decode_packet_header(buf, pos)?
+    let n: u64 = buf.len()
+    match hdr.length {
+        .Fixed(len) => {
+            let l64: u64 = len.to_u64()
+            if p + l64 > n { fail .UnexpectedEof }
+            let pkt: Packet = decode_packet_body(hdr.tag, buf[p..(p + l64)])?
+            (move pkt, p + l64)
+        },
+        .Indeterminate => {
+            let pkt: Packet = decode_packet_body(hdr.tag, buf[p..n])?
+            (move pkt, n)
+        },
+        .Partial(first_len) => {
+            let (assembled, next_p) = reassemble_partial_body(buf, p, first_len)?
+            let pkt: Packet = decode_packet_body(hdr.tag, assembled.view_of())?
+            (move pkt, next_p)
+        },
+    }
+}
+
+/// Parses all sequential OpenPGP packets from a binary wire buffer.
+pub fn parse_packets(buf: [u8]) -> Vec<Packet> fails { Error } {
+    let out: Vec<Packet> = Vec.with_capacity<Packet>(8u64)
+    let pos: u64 = 0u64
+    let n: u64 = buf.len()
+    while pos < n {
+        let (pkt, next_pos) = parse_packet(buf, pos)?
+        out.push(move pkt)
+        pos = next_pos
+    }
+    out
+}
+
+/// Encodes the body bytes of a structured `Packet` into `out`.
+pub fn encode_packet_body(mut out: std.bytes.Bytes, pkt: Packet) fails { Error } {
+    match pkt {
+        .Pkesk(p) => encode_pkesk_body(mut out, p)?,
+        .Signature(s) => encode_signature_body(mut out, s)?,
+        .Skesk(s) => encode_skesk_body(mut out, s)?,
+        .OnePassSignature(ops) => encode_ops_body(mut out, ops)?,
+        .SecretKey(sk) => encode_secret_key_body(mut out, sk)?,
+        .PublicKey(pk) => encode_public_key_body(mut out, pk)?,
+        .SecretSubkey(sk) => encode_secret_key_body(mut out, sk)?,
+        .CompressedData(cd) => {
+            out.push_byte(cd.algorithm.to_u8())
+            out.push_bytes(cd.data.view_of())
+        },
+        .SymEncryptedData(se) => out.push_bytes(se.data.view_of()),
+        .Marker => out.push_str("PGP"),
+        .LiteralData(lit) => encode_literal_data_body(mut out, lit)?,
+        .Trust(tr) => out.push_bytes(tr.data.view_of()),
+        .UserId(uid) => out.push_bytes(uid.raw.view_of()),
+        .PublicSubkey(pk) => encode_public_key_body(mut out, pk)?,
+        .UserAttribute(ua) => encode_user_attribute_body(mut out, ua)?,
+        .Seipd(s) => encode_seipd_body(mut out, s),
+        .Mdc(m) => out.push_bytes(m.digest),
+        .Padding(p) => out.push_bytes(p.data.view_of()),
+        .Unknown(u) => out.push_bytes(u.data.view_of()),
+    }
+}
+
+/// Encodes a single `Packet` (header + body) into a byte vector.
+pub fn encode_packet(pkt: Packet, format: PacketFormat) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    encode_packet_body(mut body, pkt)?
+    if body.len() > 0xFFFF_FFFFu64 { fail .InvalidLength }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    encode_packet_header(mut out, format, pkt.tag(), body.len().to_u32())?
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a sequence of `Packet`s into a single binary OpenPGP stream.
+pub fn encode_packets(packets: [Packet], format: PacketFormat) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(packets.len() * 128u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < packets.len() {
+        body.clear()
+        encode_packet_body(mut body, packets[i])?
+        if body.len() > 0xFFFF_FFFFu64 { fail .InvalidLength }
+        encode_packet_header(mut out, format, packets[i].tag(), body.len().to_u32())?
+        out.push_bytes(body.view_of())
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

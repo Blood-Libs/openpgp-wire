@@ -1,0 +1,907 @@
+namespace openpgp_wire;
+
+// Helper: bit-by-bit reference CRC-24 from RFC 4880 §6.1 to verify table-driven engine.
+@overflow(wrap)
+priv fn crc24_bit_reference(data: [u8]) -> u32 {
+    let crc: u32 = CRC24_INIT
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        crc = crc ^ (data[i].to_u32() << 16u32)
+        let b: u64 = 0u64
+        while b < 8u64 {
+            crc = crc << 1u32
+            if (crc & 0x0100_0000u32) != 0u32 {
+                crc = crc ^ CRC24_POLY
+            }
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    crc & 0x00FF_FFFFu32
+}
+
+priv fn make_pub32() -> [u8; 32] {
+    let a: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        a[i] = (i + 1u64).to_u8()
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn make_eddsa_legacy_v4_key(is_subkey: bool) -> PublicKeyPacket fails { Error } {
+    let q_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33u64)
+    q_bytes.push_byte(0x40u8)
+    let p32: [u8; 32] = make_pub32()
+    q_bytes.push_bytes(p32)
+    let q_mpi: Mpi = Mpi.from_bytes(q_bytes.view_of())?
+    PublicKeyPacket {
+        is_subkey: is_subkey,
+        version: 4u8,
+        creation_time: 0x6500_0000u32,
+        v3_expiration_days: .None,
+        algorithm: .EdDsaLegacy,
+        params: .EdDsaLegacy { curve: .Ed25519Legacy, point: move q_mpi },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. CRC-24 RFC 4880 / RFC 9580 Vectors & Table Equivalence
+// ---------------------------------------------------------------------------
+
+test "crc24_rfc_vectors" {
+    assert crc24([]) == 0x00B7_04CEu32
+    assert crc24("123456789") == 0x0021_CF02u32
+    assert crc24("123456789") == crc24_bit_reference("123456789")
+
+    // Incremental update matches one-shot.
+    let h: Crc24 = Crc24.new()
+    h.update("1234")
+    h.update([])
+    h.update("56789")
+    assert h.finish() == 0x0021_CF02u32
+
+    // Table-driven matches bit-by-bit across all 256 byte values.
+    let all_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        all_bytes.push_byte(i.to_u8())
+        i = i + 1u64
+    }
+    assert crc24(all_bytes.view_of()) == crc24_bit_reference(all_bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. ASCII Armor + Radix-64 + CRC-24
+// ---------------------------------------------------------------------------
+
+test "armor_roundtrip_types_and_widths" {
+    let payload_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload_buf.push_str("OpenPGP RFC 9580 wire format payload with binary bytes ")
+    payload_buf.push_bytes([0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFFu8, 0x21u8])
+    let payload: [u8] = payload_buf.view_of()
+    let headers: Vec<ArmorHeader> = [
+        ArmorHeader { key: "Version", value: "openpgp_wire 0.1.0" },
+        ArmorHeader { key: "Comment", value: "RFC 9580 test block" },
+        ArmorHeader { key: "Charset", value: "UTF-8" },
+    ]
+    let types: Vec<ArmorType> = [
+        .PublicKey,
+        .PrivateKey,
+        .Message,
+        .Signature,
+        .SignedMessage,
+        .ArmoredFile,
+        .MessagePart(2u32, 5u32),
+    ]
+    let ti: u64 = 0u64
+    while ti < types.len() {
+        let width: u64 = if (ti & 1u64) == 0u64 { 64u64 } else { 76u64 }
+        let armored: str = encode_armor(types[ti], headers.view_of(), payload, width, true)
+        let decoded: ArmorBlock = decode_armor_strict(armored)?
+        assert decoded.block_type == types[ti]
+        assert decoded.headers.len() == 3u64
+        assert decoded.headers[0u64].key == "Version"
+        assert decoded.headers[0u64].value == "openpgp_wire 0.1.0"
+        assert decoded.body.view_of() == payload
+        assert decoded.checksum == .Some(crc24(payload))
+        assert decoded.computed_crc24 == crc24(payload)
+        ti = ti + 1u64
+    }
+
+    // RFC 9580 optional CRC-24 omitted: decode_armor succeeds, decode_armor_strict fails.
+    let no_crc: str = encode_armor(.Message, [], payload, 64u64, false)
+    let ok_block: ArmorBlock = decode_armor(no_crc)?
+    assert ok_block.checksum is .None
+    assert ok_block.body.view_of() == payload
+    assert (try decode_armor_strict(no_crc)).is_err()
+}
+
+test "armor_crlf_leading_text_and_multi_block" {
+    let p1: [u8] = "First block data"
+    let p2: [u8] = "Second block data 12345"
+    let a1: str = encode_armor(.PublicKey, [ArmorHeader { key: "Comment", value: "one" }], p1, 64u64, true)
+    let a2: str = encode_armor(.Signature, [], p2, 76u64, true)
+    let combined: str = "Leading preamble text ignored\r\n\r\n$a1\r\n$a2"
+    let blocks: Vec<ArmorBlock> = decode_all_armor(combined)?
+    assert blocks.len() == 2u64
+    assert blocks[0u64].block_type == .PublicKey
+    assert blocks[0u64].body.view_of() == p1
+    assert blocks[1u64].block_type == .Signature
+    assert blocks[1u64].body.view_of() == p2
+}
+
+test "armor_error_cases" {
+    let valid: str = encode_armor(.Message, [], "hello world", 64u64, true)
+
+    // Corrupt CRC-24 checksum line.
+    let bad_crc: str = "-----BEGIN PGP MESSAGE-----\n\naGVsbG8gd29ybGQ=\n=AAAA\n-----END PGP MESSAGE-----\n"
+    let crc_err = try decode_armor(bad_crc)
+    match crc_err {
+        .Err(.CrcMismatch(_, _)) => (),
+        _ => assert false,
+    }
+
+    // Mismatched footer type.
+    let bad_footer: str = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\naGVsbG8=\n-----END PGP SIGNATURE-----\n"
+    assert (try decode_armor(bad_footer)).is_err()
+
+    // Invalid Base64 character.
+    let bad_b64: str = "-----BEGIN PGP MESSAGE-----\n\naGVs@G8=\n-----END PGP MESSAGE-----\n"
+    let b64_err = try decode_armor(bad_b64)
+    match b64_err {
+        .Err(.InvalidBase64(_)) => (),
+        _ => assert false,
+    }
+
+    // Missing blank line and missing footer.
+    assert (try decode_armor("-----BEGIN PGP MESSAGE-----\nVersion: x\n")).is_err()
+    assert (try decode_armor("no armor here")).is_err()
+    assert (try decode_armor(valid)).is_ok()
+}
+
+test "upstream_rpgp_real_armored_revocation_vector" {
+    // Real revocation signature vector from rpgp/src/packet/signature/de.rs (`test_unknown_revocation_code`).
+    let revocation: str = "-----BEGIN PGP SIGNATURE-----\n\nwsASBCAWCgCEBYJlrwiYCRACvMqAWdPpHUcUAAAAAAAeACBzYWx0QG5vdGF0aW9u\ncy5zZXF1b2lhLXBncC5vcmfPfjVZJ9PXSt4854s05WU+Tj5QZwuhA5+LEHEUborP\nPxQdQnJldm9jYXRpb24gbWVzc2FnZRYhBKfuT6/w5BLl1XTGUgK8yoBZ0+kdAABi\nlQEAkpvZ3A2RGtRdCne/dOZtqoX7oCCZKCPyfZS9I9roc5oBAOj4aklEBejYuTKF\nSW+kj0jFDKC2xb/o8hbkTpwPtsoI\n=0ajX\n-----END PGP SIGNATURE-----\n"
+    let block: ArmorBlock = decode_armor_strict(revocation)?
+    assert block.block_type == .Signature
+    let packets: Vec<Packet> = parse_packets(block.body.view_of())?
+    assert packets.len() == 1u64
+    match packets[0u64] {
+        .Signature(sig) => {
+            assert sig.version == 4u8
+            assert sig.sig_type == .KeyRevocation
+            assert sig.pub_alg == .EdDsaLegacy
+            assert sig.hash_alg == .Sha512
+            assert sig.creation_time() == .Some(0x65AF_0898u32)
+            match sig.issuer_fingerprint() {
+                .Some(fp) => assert fp.to_hex() == "a7ee4faff0e412e5d574c65202bcca8059d3e91d",
+                .None => assert false,
+            }
+            match sig.issuer_key_id() {
+                .Some(kid) => assert kid.to_hex() == "02bcca8059d3e91d",
+                .None => assert false,
+            }
+            // Verify unknown revocation code 0x42 + NotationData subpacket are decoded cleanly.
+            let saw_rev: bool = false
+            let saw_notation: bool = false
+            let i: u64 = 0u64
+            while i < sig.hashed_subpackets.len() {
+                match sig.hashed_subpackets[i].body {
+                    .ReasonForRevocation { code, reason } => {
+                        assert code == 0x42u8
+                        assert std.text.from_utf8_slice(reason.view_of())? == "revocation message"
+                        saw_rev = true
+                    },
+                    .NotationData { name, .. } => {
+                        assert std.text.from_utf8_slice(name.view_of())? == "salt@notations.sequoia-pgp.org"
+                        saw_notation = true
+                    },
+                    _ => (),
+                }
+                i = i + 1u64
+            }
+            assert saw_rev
+            assert saw_notation
+            // Round-trip signature packet body.
+            let wire: Vec<u8> = encode_packet(.Signature(sig.clone()), .New)?
+            let reparsed: Vec<Packet> = parse_packets(wire.view_of())?
+            assert reparsed.len() == 1u64
+            assert reparsed[0u64] == .Signature(sig.clone())
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Packet Framing: Old, New, and Partial Body Length Reassembly
+// ---------------------------------------------------------------------------
+
+test "packet_headers_old_and_new_vectors" {
+    // Vectors from rpgp/src/packet/header.rs & src/types/packet.rs.
+    let (h1, p1) = decode_packet_header([0xD1u8, 0xFFu8, 0x00u8, 0x00u8, 0x13u8, 0x6Du8], 0u64)?
+    assert p1 == 6u64
+    assert h1.format == .New
+    assert h1.tag == .UserAttribute
+    assert h1.length == .Fixed(4973u32)
+
+    let (h2, p2) = decode_packet_header([0xC2u8, 0xC0u8, 0x6Eu8], 0u64)?
+    assert p2 == 3u64
+    assert h2.format == .New
+    assert h2.tag == .Signature
+    assert h2.length == .Fixed(302u32)
+
+    let (h3, p3) = decode_packet_header([0xC2u8, 0xC0u8, 0x6Fu8], 0u64)?
+    assert p3 == 3u64
+    assert h3.length == .Fixed(303u32)
+
+    // Old format 1-octet, 2-octet, 4-octet, and indeterminate lengths.
+    let (o1, op1) = decode_packet_header([0xB4u8, 0x0Au8], 0u64)?
+    assert op1 == 2u64
+    assert o1.format == .Old
+    assert o1.tag == .UserId
+    assert o1.length == .Fixed(10u32)
+
+    let (o2, op2) = decode_packet_header([0x99u8, 0x01u8, 0x0Du8], 0u64)?
+    assert op2 == 3u64
+    assert o2.format == .Old
+    assert o2.tag == .PublicKey
+    assert o2.length == .Fixed(269u32)
+
+    let (o4, op4) = decode_packet_header([0xAEu8, 0x00u8, 0x01u8, 0x00u8, 0x05u8], 0u64)?
+    assert op4 == 5u64
+    assert o4.format == .Old
+    assert o4.tag == .LiteralData
+    assert o4.length == .Fixed(65541u32)
+
+    let (oi, opi) = decode_packet_header([0xAFu8], 0u64)?
+    assert opi == 1u64
+    assert oi.format == .Old
+    assert oi.tag == .LiteralData
+    assert oi.length == .Indeterminate
+
+    // Invalid header bit 7 = 0 and tag = 0.
+    assert (try decode_packet_header([0x40u8, 0x01u8], 0u64)).is_err()
+    assert (try decode_packet_header([0xC0u8, 0x01u8], 0u64)).is_err()
+    assert (try decode_packet_header([0x80u8, 0x01u8], 0u64)).is_err()
+}
+
+test "partial_body_length_reassembly_and_validation" {
+    // Construct a New-format LiteralData packet split across Partial(512) + Partial(512) + Fixed(13).
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1100u64)
+    wire.push_byte(0xC0u8 | 11u8) // New LiteralData
+    wire.push_byte(224u8 + 9u8)   // Partial 2^9 = 512 bytes
+    // Literal header inside first chunk: 'b', name_len=4, "test", date=0x65000000 (10 bytes total)
+    wire.push_byte(0x62u8)
+    wire.push_byte(4u8)
+    wire.push_str("test")
+    wire.push_u32_be(0x6500_0000u32)
+    let k: u64 = 0u64
+    while k < 502u64 {
+        wire.push_byte(0x41u8)
+        k = k + 1u64
+    }
+    // Second partial chunk: 512 bytes of 'B'
+    wire.push_byte(224u8 + 9u8)
+    k = 0u64
+    while k < 512u64 {
+        wire.push_byte(0x42u8)
+        k = k + 1u64
+    }
+    // Final fixed chunk: 13 bytes of 'C'
+    wire.push_byte(13u8)
+    k = 0u64
+    while k < 13u64 {
+        wire.push_byte(0x43u8)
+        k = k + 1u64
+    }
+
+    let packets: Vec<Packet> = parse_packets(wire.view_of())?
+    assert packets.len() == 1u64
+    match packets[0u64] {
+        .LiteralData(lit) => {
+            assert lit.format == .Binary
+            assert lit.filename_str()? == "test"
+            assert lit.date == 0x6500_0000u32
+            assert lit.data.len() == 502u64 + 512u64 + 13u64
+            assert lit.data[0u64] == 0x41u8
+            assert lit.data[501u64] == 0x41u8
+            assert lit.data[502u64] == 0x42u8
+            assert lit.data[1013u64] == 0x42u8
+            assert lit.data[1014u64] == 0x43u8
+            assert lit.data[1026u64] == 0x43u8
+        },
+        _ => assert false,
+    }
+
+    // Illegal first partial length of 256 bytes (2^8 < 512) MUST be rejected per RFC 9580 §4.2.1.4.
+    let bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(270u64)
+    bad.push_byte(0xC0u8 | 11u8)
+    bad.push_byte(224u8 + 8u8) // 256 bytes -> invalid first chunk
+    let i: u64 = 0u64
+    while i < 260u64 {
+        bad.push_byte(0u8)
+        i = i + 1u64
+    }
+    assert (try parse_packets(bad.view_of())).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 4. MPI Strict Encoding & Decoding
+// ---------------------------------------------------------------------------
+
+test "mpi_valid_and_strict_rejection" {
+    // Zero MPI
+    let z: Mpi = Mpi.from_bytes([0u8, 0u8])?
+    assert z.bit_length == 0u16
+    assert z.data.is_empty()
+
+    // 9-bit MPI: 0x01FF
+    let m9: Mpi = Mpi.from_bytes([0u8, 0x01u8, 0xFFu8])?
+    assert m9.bit_length == 9u16
+    assert m9.data.len() == 2u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mpi(mut buf, m9)
+    let (dec9, p9) = decode_mpi(buf.view_of(), 0u64)?
+    assert p9 == 4u64
+    assert dec9 == m9
+
+    // Reject leading zero byte when bits > 0.
+    assert (try decode_mpi([0x00u8, 0x08u8, 0x00u8], 0u64)).is_err()
+    // Reject MSB mismatch (declared 9 bits, actual 10 bits: 0x02 0x00).
+    assert (try decode_mpi([0x00u8, 0x09u8, 0x02u8, 0x00u8], 0u64)).is_err()
+    // Reject MSB mismatch (declared 10 bits, actual 9 bits: 0x01 0x00).
+    assert (try decode_mpi([0x00u8, 0x0Au8, 0x01u8, 0x00u8], 0u64)).is_err()
+    // Reject exceeding MAX_MPI_BITS (16385 = 0x4001).
+    assert (try decode_mpi([0x40u8, 0x01u8, 0x01u8], 0u64)).is_err()
+    // Reject truncated MPI.
+    assert (try decode_mpi([0x00u8, 0x10u8, 0x80u8], 0u64)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Public Keys (v4 & v6), Fingerprints & Secret Keys + S2K
+// ---------------------------------------------------------------------------
+
+test "public_key_v4_and_v6_fingerprints_and_roundtrip" {
+    // v4 EdDSALegacy key verified against independent Node crypto SHA-1 oracle.
+    let v4pk: PublicKeyPacket = make_eddsa_legacy_v4_key(false)?
+    let v4fp: Fingerprint = v4pk.fingerprint()?
+    assert v4fp.version() == 4u8
+    assert v4fp.len() == 20u64
+    assert v4fp.to_hex() == "50456fa5f5f527fbb7ad8fe508d9ffa662927b53"
+    assert v4pk.key_id()?.to_hex() == "08d9ffa662927b53"
+
+    let v4wire: Vec<u8> = encode_packet(.PublicKey(v4pk.clone()), .Old)?
+    let v4parsed: Vec<Packet> = parse_packets(v4wire.view_of())?
+    assert v4parsed.len() == 1u64
+    assert v4parsed[0u64] == .PublicKey(v4pk)
+
+    // v6 Ed25519 key (RFC 9580) verified against independent Node crypto SHA-256 oracle.
+    let v6pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: false,
+        version: 6u8,
+        creation_time: 0x6600_0000u32,
+        v3_expiration_days: .None,
+        algorithm: .Ed25519,
+        params: .Ed25519 { key: make_pub32() },
+    }
+    let v6fp: Fingerprint = v6pk.fingerprint()?
+    assert v6fp.version() == 6u8
+    assert v6fp.len() == 32u64
+    assert v6fp.to_hex() == "bd31a718c1711a830b4fa1a2090d96c4f6fd3b39526095281e4d66d4a8865300"
+    assert v6pk.key_id()?.to_hex() == "bd31a718c1711a83"
+
+    let v6wire: Vec<u8> = encode_packet(.PublicKey(v6pk.clone()), .New)?
+    let v6parsed: Vec<Packet> = parse_packets(v6wire.view_of())?
+    assert v6parsed.len() == 1u64
+    assert v6parsed[0u64] == .PublicKey(v6pk)
+
+    // Also test RSA, ECDSA P-256, ECDH Curve25519Legacy, X25519, X448, Ed448 round-trip.
+    let n_mpi: Mpi = Mpi.from_bytes([0x80u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8])?
+    let e_mpi: Mpi = Mpi.from_bytes([0x01u8, 0x00u8, 0x01u8])?
+    let rsa_pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: true,
+        version: 4u8,
+        creation_time: 1700000000u32,
+        v3_expiration_days: .None,
+        algorithm: .RsaEncryptOrSign,
+        params: .Rsa { n: move n_mpi, e: move e_mpi },
+    }
+    let ecdh_pt: Mpi = Mpi.from_bytes([0x40u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    let ecdh_pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: true,
+        version: 4u8,
+        creation_time: 1700000001u32,
+        v3_expiration_days: .None,
+        algorithm: .Ecdh,
+        params: .Ecdh { curve: .Curve25519Legacy, point: move ecdh_pt, kdf_hash: .Sha256, kdf_sym: .Aes128 },
+    }
+    let x448_pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: true,
+        version: 6u8,
+        creation_time: 1700000002u32,
+        v3_expiration_days: .None,
+        algorithm: .X448,
+        params: .X448 { key: [0x5Au8; 56] },
+    }
+    let ed448_pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: false,
+        version: 6u8,
+        creation_time: 1700000003u32,
+        v3_expiration_days: .None,
+        algorithm: .Ed448,
+        params: .Ed448 { key: [0xA5u8; 57] },
+    }
+    let batch: Vec<Packet> = [
+        .PublicSubkey(rsa_pk),
+        .PublicSubkey(ecdh_pk),
+        .PublicSubkey(x448_pk),
+        .PublicKey(ed448_pk),
+    ]
+    let wire_batch: Vec<u8> = encode_packets(batch.view_of(), .New)?
+    let parsed_batch: Vec<Packet> = parse_packets(wire_batch.view_of())?
+    assert parsed_batch == batch
+}
+
+test "secret_keys_and_s2k_all_variants" {
+    // S2K count formula: (16 + (c & 15)) << ((c >> 4) + 6)
+    assert decode_s2k_count(0u8) == 1024u64
+    assert decode_s2k_count(96u8) == 65536u64
+    assert decode_s2k_count(224u8) == 16777216u64
+    assert decode_s2k_count(255u8) == 65011712u64
+    assert decode_argon2_memory_kib(16u8)? == 65536u64
+    assert (try decode_argon2_memory_kib(32u8)).is_err()
+
+    let v4pk: PublicKeyPacket = make_eddsa_legacy_v4_key(false)?
+    let sk_unprot: SecretKeyPacket = SecretKeyPacket {
+        public_key: v4pk.clone(),
+        s2k_usage: .Unprotected,
+        secret_data: [0x01u8, 0x02u8, 0x03u8, 0x04u8],
+    }
+    let sk_cfb: SecretKeyPacket = SecretKeyPacket {
+        public_key: v4pk.clone(),
+        s2k_usage: .CfbSha1 {
+            cipher: .Aes256,
+            s2k: .IteratedSalted { hash: .Sha256, salt: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], count_byte: 224u8 },
+            iv: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8],
+        },
+        secret_data: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8],
+    }
+    let v6pk: PublicKeyPacket = PublicKeyPacket {
+        is_subkey: true,
+        version: 6u8,
+        creation_time: 1700000100u32,
+        v3_expiration_days: .None,
+        algorithm: .X25519,
+        params: .X25519 { key: make_pub32() },
+    }
+    let sk_v6_aead: SecretKeyPacket = SecretKeyPacket {
+        public_key: move v6pk,
+        s2k_usage: .Aead {
+            cipher: .Aes256,
+            aead: .Ocb,
+            s2k: .Argon2 { salt: [0x11u8; 16], passes: 3u8, parallelism: 4u8, memory_exp: 16u8 },
+            nonce: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8],
+        },
+        secret_data: [0x42u8, 0x43u8, 0x44u8, 0x45u8],
+    }
+
+    let pkts: Vec<Packet> = [
+        .SecretKey(sk_unprot),
+        .SecretKey(sk_cfb),
+        .SecretSubkey(sk_v6_aead),
+    ]
+    let wire: Vec<u8> = encode_packets(pkts.view_of(), .New)?
+    let parsed: Vec<Packet> = parse_packets(wire.view_of())?
+    assert parsed == pkts
+}
+
+// ---------------------------------------------------------------------------
+// 6. Signatures (v3, v4, v6) & Full Subpacket Suite + Depth Guard
+// ---------------------------------------------------------------------------
+
+test "signature_v3_v4_v6_and_all_subpackets" {
+    let kid: KeyId = KeyId.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    let fp4: Fingerprint = .V4([0x12u8; 20])
+    let fp6: Fingerprint = .V6([0x34u8; 32])
+    let r_mpi: Mpi = Mpi.from_bytes([0x99u8, 0x88u8, 0x77u8, 0x66u8])?
+    let s_mpi: Mpi = Mpi.from_bytes([0x55u8, 0x44u8, 0x33u8, 0x22u8])?
+
+    // Embedded backsig
+    let embedded: SignaturePacket = SignaturePacket {
+        version: 4u8,
+        sig_type: .PrimaryKeyBinding,
+        pub_alg: .EdDsaLegacy,
+        hash_alg: .Sha256,
+        v3_creation_time: .None,
+        v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(1700000000u32) },
+        ],
+        unhashed_subpackets: [
+            Subpacket { is_critical: false, body: .IssuerKeyId(kid) },
+        ],
+        hash_prefix: [0x11u8, 0x22u8],
+        salt: [],
+        signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let sig_v4: SignaturePacket = SignaturePacket {
+        version: 4u8,
+        sig_type: .CertPositive,
+        pub_alg: .EdDsaLegacy,
+        hash_alg: .Sha256,
+        v3_creation_time: .None,
+        v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: true, body: .CreationTime(1700000500u32) },
+            Subpacket { is_critical: false, body: .ExpirationTime(86400u32) },
+            Subpacket { is_critical: false, body: .Exportable(true) },
+            Subpacket { is_critical: false, body: .Trust { level: 1u8, amount: 120u8 } },
+            Subpacket { is_critical: false, body: .Regexp(std.bytes.of_str("<[^>]+[@.]example\\.com>$")) },
+            Subpacket { is_critical: false, body: .Revocable(true) },
+            Subpacket { is_critical: false, body: .KeyExpiration(31536000u32) },
+            Subpacket { is_critical: false, body: .PreferredSymmetric([.Aes256, .Aes128]) },
+            Subpacket { is_critical: false, body: .RevocationKey { class: 0x80u8, pub_alg: .EdDsaLegacy, fingerprint: fp4.as_bytes_vec() } },
+            Subpacket { is_critical: false, body: .NotationData { human_readable: true, flags: [0x80u8, 0u8, 0u8, 0u8], name: std.bytes.of_str("env@test"), value: std.bytes.of_str("prod") } },
+            Subpacket { is_critical: false, body: .PreferredHash([.Sha512, .Sha256]) },
+            Subpacket { is_critical: false, body: .PreferredCompression([.Zlib, .Zip, .Uncompressed]) },
+            Subpacket { is_critical: false, body: .KeyServerPrefs([0x80u8]) },
+            Subpacket { is_critical: false, body: .PreferredKeyServer("hkps://keys.openpgp.org") },
+            Subpacket { is_critical: false, body: .PrimaryUserId(true) },
+            Subpacket { is_critical: false, body: .PolicyUri("https://example.org/policy") },
+            Subpacket { is_critical: false, body: .KeyFlags([0x03u8]) },
+            Subpacket { is_critical: false, body: .SignerUserId(std.bytes.of_str("Alice <alice@example.org>")) },
+            Subpacket { is_critical: false, body: .ReasonForRevocation { code: 2u8, reason: std.bytes.of_str("compromised") } },
+            Subpacket { is_critical: false, body: .Features([0x09u8]) },
+            Subpacket { is_critical: false, body: .SignatureTarget { pub_alg: .EdDsaLegacy, hash_alg: .Sha256, digest: [0x77u8, 0x88u8, 0x99u8, 0xAAu8] } },
+            Subpacket { is_critical: false, body: .EmbeddedSignature(std.Box.new(move embedded)) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp4.clone()) },
+            Subpacket { is_critical: false, body: .PreferredAeadLegacy([.Ocb, .Eax]) },
+            Subpacket { is_critical: false, body: .IntendedRecipientFingerprint(fp6.clone()) },
+            Subpacket { is_critical: false, body: .PreferredAead([AeadCiphersuite { cipher: .Aes256, aead: .Ocb }, AeadCiphersuite { cipher: .Aes128, aead: .Gcm }]) },
+            Subpacket { is_critical: false, body: .Unknown { typ: 105u8, data: [0x01u8, 0x02u8] } },
+        ],
+        unhashed_subpackets: [
+            Subpacket { is_critical: false, body: .IssuerKeyId(kid) },
+        ],
+        hash_prefix: [0xABu8, 0xCDu8],
+        salt: [],
+        signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let sig_v3: SignaturePacket = SignaturePacket {
+        version: 3u8,
+        sig_type: .Binary,
+        pub_alg: .RsaEncryptOrSign,
+        hash_alg: .Sha256,
+        v3_creation_time: .Some(1600000000u32),
+        v3_issuer: .Some(kid),
+        hashed_subpackets: [],
+        unhashed_subpackets: [],
+        hash_prefix: [0x12u8, 0x34u8],
+        salt: [],
+        signature_data: .Mpis([r_mpi.clone()]),
+    }
+
+    let sig_v6: SignaturePacket = SignaturePacket {
+        version: 6u8,
+        sig_type: .Binary,
+        pub_alg: .Ed25519,
+        hash_alg: .Sha256,
+        v3_creation_time: .None,
+        v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(1710000000u32) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp6.clone()) },
+        ],
+        unhashed_subpackets: [],
+        hash_prefix: [0x55u8, 0x66u8],
+        salt: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8],
+        signature_data: .Raw(copy_slice_to_vec([0x7Au8; 64])),
+    }
+
+    let pkts: Vec<Packet> = [.Signature(sig_v3), .Signature(sig_v4), .Signature(sig_v6)]
+    let wire: Vec<u8> = encode_packets(pkts.view_of(), .New)?
+    let parsed: Vec<Packet> = parse_packets(wire.view_of())?
+    assert parsed == pkts
+
+    // Verify v6 bad salt length is rejected.
+    let bad_v6: SignaturePacket = SignaturePacket {
+        version: 6u8,
+        sig_type: .Binary,
+        pub_alg: .Ed25519,
+        hash_alg: .Sha256,
+        v3_creation_time: .None,
+        v3_issuer: .None,
+        hashed_subpackets: [],
+        unhashed_subpackets: [],
+        hash_prefix: [0u8, 0u8],
+        salt: [1u8, 2u8, 3u8], // SHA-256 requires 16-byte salt
+        signature_data: .Raw(copy_slice_to_vec([0u8; 64])),
+    }
+    let bad_v6_wire: Vec<u8> = encode_packet(.Signature(move bad_v6), .New)?
+    assert (try parse_packets(bad_v6_wire.view_of())).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 7. All Remaining Packet Types: PKESK, SKESK, OPS, Literal, UserID, UA, SEIPD, MDC, Marker, Padding
+// ---------------------------------------------------------------------------
+
+test "all_packet_types_roundtrip_and_validation" {
+    let kid: KeyId = KeyId.from_bytes([0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8])
+    let fp6: Fingerprint = .V6([0x99u8; 32])
+    let pkts: Vec<Packet> = [
+        .Pkesk(.V3 { key_id: kid, pub_alg: .RsaEncryptOrSign, encrypted_key: [1u8, 2u8, 3u8, 4u8] }),
+        .Pkesk(.V6 { fingerprint: .Some(move fp6), pub_alg: .X25519, encrypted_key: [5u8, 6u8, 7u8] }),
+        .Pkesk(.V6 { fingerprint: .None, pub_alg: .X25519, encrypted_key: [8u8, 9u8] }),
+        .Skesk(.V4 { cipher: .Aes256, s2k: .IteratedSalted { hash: .Sha256, salt: [9u8; 8], count_byte: 200u8 }, encrypted_key: [0xAAu8, 0xBBu8] }),
+        .Skesk(.V6 { cipher: .Aes256, aead: .Ocb, s2k: .Argon2 { salt: [0x33u8; 16], passes: 3u8, parallelism: 4u8, memory_exp: 16u8 }, iv: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8], encrypted_key: [0xCCu8, 0xDDu8] }),
+        .OnePassSignature(.V3 { sig_type: .Binary, hash_alg: .Sha256, pub_alg: .EdDsaLegacy, key_id: kid, nested: false }),
+        .OnePassSignature(.V6 { sig_type: .Text, hash_alg: .Sha512, pub_alg: .Ed25519, salt: copy_slice_to_vec([0x55u8; 32]), fingerprint: [0x77u8; 32], nested: true }),
+        .CompressedData(CompressedDataPacket { algorithm: .Zlib, data: [0x78u8, 0x9Cu8, 0x03u8, 0x00u8] }),
+        .SymEncryptedData(SymEncryptedDataPacket { data: [1u8, 2u8, 3u8] }),
+        .Marker,
+        .LiteralData(LiteralDataPacket { format: .Utf8, filename: std.bytes.of_str("readme.txt"), date: 1700000000u32, data: std.bytes.of_str("hello openpgp") }),
+        .Trust(TrustPacket { data: [0x00u8, 0x01u8] }),
+        .UserId(UserIdPacket { raw: std.bytes.of_str("Alice <alice@example.org>") }),
+        .UserAttribute(UserAttributePacket { subpackets: [UserAttributeSubpacket { subpacket_type: 1u8, data: [0x10u8, 0x00u8, 0x01u8, 0x01u8] }] }),
+        .Seipd(.V1 { data: [0x11u8, 0x22u8, 0x33u8] }),
+        .Seipd(.V2 { cipher: .Aes256, aead: .Gcm, chunk_size_byte: 6u8, salt: [0xEEu8; 32], data: [0x44u8, 0x55u8] }),
+        .Mdc(MdcPacket { digest: [0xABu8; 20] }),
+        .Padding(PaddingPacket { data: [0x00u8, 0xFFu8, 0x55u8, 0xAAu8] }),
+    ]
+
+    let wire: Vec<u8> = encode_packets(pkts.view_of(), .New)?
+    let parsed: Vec<Packet> = parse_packets(wire.view_of())?
+    assert parsed == pkts
+
+    // Reject malformed Marker (!= "PGP") and MDC (!= 20 bytes).
+    assert (try decode_packet_body(.Marker, "BAD")).is_err()
+    assert (try decode_packet_body(.Mdc, [0u8; 19])).is_err()
+    assert (try decode_packet_body(.Mdc, [0u8; 21])).is_err()
+}
+
+test "embedded_signature_depth_limit_and_v6_s2k_rejection" {
+    // Build a chain of 66 nested EmbeddedSignature subpackets -> must fail with DepthLimitExceeded.
+    let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    inner.push_bytes([4u8, 0x19u8, 22u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0x80u8, 0u8, 8u8, 0x80u8])
+    let cur: Vec<u8> = std.bytes.Bytes.into_vec(move inner)
+    let depth: u64 = 0u64
+    while depth < 66u64 {
+        let sp_len: u64 = 1u64 + cur.len()
+        let hsub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp_len + 5u64)
+        if sp_len < 192u64 {
+            hsub.push_byte(sp_len.to_u8())
+        } else {
+            let adj: u64 = sp_len - 192u64
+            hsub.push_byte(((adj >> 8u64) + 192u64).to_u8())
+            hsub.push_byte((adj & 0xFFu64).to_u8())
+        }
+        hsub.push_byte(32u8) // EmbeddedSignature
+        hsub.push_bytes(cur.view_of())
+
+        let outer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hsub.len() + 18u64)
+        outer.push_bytes([4u8, 0x19u8, 22u8, 8u8])
+        outer.push_u16_be(hsub.len().to_u16())
+        outer.push_bytes(hsub.view_of())
+        outer.push_u16_be(0u16)
+        outer.push_bytes([0u8, 0u8, 0u8, 8u8, 0x80u8, 0u8, 8u8, 0x80u8])
+        cur = std.bytes.Bytes.into_vec(move outer)
+        depth = depth + 1u64
+    }
+    match try decode_signature_body(cur.view_of()) {
+        .Err(.DepthLimitExceeded) => (),
+        _ => assert false,
+    }
+
+    // Reject v6 secret key with S2K usage 255 (Malleable CFB forbidden in RFC 9580).
+    let v6_bad_sk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    v6_bad_sk.push_byte(6u8)
+    v6_bad_sk.push_u32_be(1700000000u32)
+    v6_bad_sk.push_byte(27u8) // Ed25519
+    v6_bad_sk.push_u32_be(32u32)
+    v6_bad_sk.push_bytes(make_pub32())
+    v6_bad_sk.push_byte(255u8) // forbidden for v6
+    assert (try decode_secret_key_body(v6_bad_sk.view_of(), false)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Transferable Public Key (Certificate) Inspector
+// ---------------------------------------------------------------------------
+
+test "certificate_inspector_full_lifecycle" {
+    let primary: PublicKeyPacket = make_eddsa_legacy_v4_key(false)?
+    let fp: Fingerprint = primary.fingerprint()?
+    let kid: KeyId = fp.key_id()
+    let sub: PublicKeyPacket = make_eddsa_legacy_v4_key(true)?
+    let r_mpi: Mpi = Mpi.from_bytes([0x81u8, 0x02u8, 0x03u8])?
+    let s_mpi: Mpi = Mpi.from_bytes([0x91u8, 0x02u8, 0x03u8])?
+
+    let direct_sig: SignaturePacket = SignaturePacket {
+        version: 4u8, sig_type: .DirectKey, pub_alg: .EdDsaLegacy, hash_alg: .Sha256,
+        v3_creation_time: .None, v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(0x6500_0000u32) },
+            Subpacket { is_critical: false, body: .KeyFlags([0x01u8]) },
+            Subpacket { is_critical: false, body: .KeyExpiration(86400u32) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp.clone()) },
+        ],
+        unhashed_subpackets: [Subpacket { is_critical: false, body: .IssuerKeyId(kid) }],
+        hash_prefix: [1u8, 2u8], salt: [], signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let uid1_self: SignaturePacket = SignaturePacket {
+        version: 4u8, sig_type: .CertPositive, pub_alg: .EdDsaLegacy, hash_alg: .Sha256,
+        v3_creation_time: .None, v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(0x6500_0001u32) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp.clone()) },
+        ],
+        unhashed_subpackets: [],
+        hash_prefix: [3u8, 4u8], salt: [], signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let uid2_self: SignaturePacket = SignaturePacket {
+        version: 4u8, sig_type: .CertPositive, pub_alg: .EdDsaLegacy, hash_alg: .Sha256,
+        v3_creation_time: .None, v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(0x6500_0002u32) },
+            Subpacket { is_critical: false, body: .PrimaryUserId(true) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp.clone()) },
+        ],
+        unhashed_subpackets: [],
+        hash_prefix: [5u8, 6u8], salt: [], signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let uid2_third_party: SignaturePacket = SignaturePacket {
+        version: 4u8, sig_type: .CertGeneric, pub_alg: .EdDsaLegacy, hash_alg: .Sha256,
+        v3_creation_time: .None, v3_issuer: .None,
+        hashed_subpackets: [Subpacket { is_critical: false, body: .CreationTime(0x6500_0003u32) }],
+        unhashed_subpackets: [Subpacket { is_critical: false, body: .IssuerKeyId(KeyId.from_bytes([9u8; 8])) }],
+        hash_prefix: [7u8, 8u8], salt: [], signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let sub_bind: SignaturePacket = SignaturePacket {
+        version: 4u8, sig_type: .SubkeyBinding, pub_alg: .EdDsaLegacy, hash_alg: .Sha256,
+        v3_creation_time: .None, v3_issuer: .None,
+        hashed_subpackets: [
+            Subpacket { is_critical: false, body: .CreationTime(0x6500_0004u32) },
+            Subpacket { is_critical: false, body: .KeyFlags([0x0Cu8]) },
+            Subpacket { is_critical: false, body: .IssuerFingerprint(fp.clone()) },
+        ],
+        unhashed_subpackets: [],
+        hash_prefix: [9u8, 10u8], salt: [], signature_data: .Mpis([r_mpi.clone(), s_mpi.clone()]),
+    }
+
+    let packets: Vec<Packet> = [
+        .PublicKey(primary),
+        .Signature(direct_sig),
+        .UserId(UserIdPacket { raw: std.bytes.of_str("Secondary <sec@example.org>") }),
+        .Signature(uid1_self),
+        .UserId(UserIdPacket { raw: std.bytes.of_str("Primary <pri@example.org>") }),
+        .Signature(uid2_self),
+        .Signature(uid2_third_party),
+        .PublicSubkey(sub),
+        .Signature(sub_bind),
+    ]
+
+    let wire: Vec<u8> = encode_packets(packets.view_of(), .New)?
+    let armored: str = encode_armor(.PublicKey, [], wire.view_of(), 64u64, true)
+    let cert: Certificate = parse_armored_certificate(armored)?
+
+    assert cert.primary_fingerprint()? == fp
+    assert cert.primary_key_id()? == kid
+    assert !cert.is_revoked()
+    assert cert.primary_user_id() == .Some("Primary <pri@example.org>")
+    assert cert.effective_key_flags() == .Some(0x01u8)
+    assert cert.expiration_timestamp() == .Some(0x6500_0000u64 + 86400u64)
+    assert cert.user_ids.len() == 2u64
+    assert cert.user_ids[1u64].self_signatures.len() == 1u64
+    assert cert.user_ids[1u64].third_party_signatures.len() == 1u64
+    assert cert.subkeys.len() == 1u64
+    assert cert.subkeys[0u64].binding_signatures.len() == 1u64
+}
+
+test "upstream_rpgp_real_gnupg_certificate_adsk" {
+    // Real GnuPG-generated Ed25519Legacy + 2x Curve25519Legacy ECDH certificate from rpgp/tests/adsk.pub.asc
+    let armored: str = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEZ7L6sxYJKwYBBAHaRw8BAQdAWqQl5auZZ3qe4muVVMGDN7og7gZ9l4e+Qtlm\njloV2bq0GUFsaWNlIDxhbGljZUBleGFtcGxlLm9yZz6ImQQTFgoAQRYhBFKcuRjB\nCmlSdwGkfEE2bSxKrJlGBQJnsvqzAhsDBQkFo5qABQsJCAcCAiICBhUKCQgLAgQW\nAgMBAh4HAheAAAoJEEE2bSxKrJlGgPgBAKLt1QzVw7yn1bwVXSkfHLmr+abCoBhx\nopZMC3nZRXtOAP9J6exB/J4vYWEyCy7Pahzz2K5wcF69v6qKqOxD6oIPC7g4BGey\n+rMSCisGAQQBl1UBBQEBB0DYyHyH1wK4Qd+Dp34YabtVYno72QG/twSsbqIr2Myp\nGAMBCAeIfgQYFgoAJhYhBFKcuRjBCmlSdwGkfEE2bSxKrJlGBQJnsvqzAhsMBQkF\no5qAAAoJEEE2bSxKrJlGMowBAKTOuwjKWBNUMlUSpPlmvlQNP/yfkVeDgr9XKDgq\nT+SNAQDDILArscq03VH+EhsselWuWc466R1vII8zicbdpd/vB7g4BGey+sMSCisG\nAQQBl1UBBQEBB0CSbEj6dzO+Seafyoka9AURHnWtzn2CH6u+PNHwH0W4IQMBCAeI\ndQQYFgoAJxYhBFKcuRjBCmlSdwGkfEE2bSxKrJlGBQJnsvrDAxsABAUJBaOagAAA\nKy8BAMcLJDVCntc+JLYGSMLWlXV3zrlZ2E/zg75Vu95FeUd1AQC5fsFc36P1mUGF\nkLjPdO4E38nDDWlwN/NlVIM5KHC7AA==\n=/a4t\n-----END PGP PUBLIC KEY BLOCK-----"
+    let block: ArmorBlock = decode_armor_strict(armored)?
+    assert block.block_type == .PublicKey
+    let packets: Vec<Packet> = parse_packets(block.body.view_of())?
+    assert packets.len() == 7u64
+    let cert: Certificate = inspect_certificate(packets.view_of())?
+    assert cert.primary_fingerprint()?.to_hex() == "529cb918c10a69527701a47c41366d2c4aac9946"
+    assert cert.primary_key_id()?.to_hex() == "41366d2c4aac9946"
+    assert cert.primary_user_id() == .Some("Alice <alice@example.org>")
+    assert cert.user_ids.len() == 1u64
+    assert cert.user_ids[0u64].self_signatures.len() == 1u64
+    assert cert.subkeys.len() == 2u64
+    assert cert.subkeys[0u64].subkey.algorithm == .Ecdh
+    assert cert.subkeys[0u64].binding_signatures.len() == 1u64
+    assert cert.subkeys[1u64].subkey.algorithm == .Ecdh
+    assert cert.subkeys[1u64].binding_signatures.len() == 1u64
+    assert !cert.is_revoked()
+    // Full binary round-trip of all 7 packets.
+    let reencoded: Vec<u8> = encode_packets(packets.view_of(), .Old)?
+    assert reencoded == block.body
+}
+
+// ---------------------------------------------------------------------------
+// 9. Property / Fuzz Tests with std.Tape
+// ---------------------------------------------------------------------------
+
+test "tape_mpi_and_armor_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Draw random payload bytes (0..96 bytes) and round-trip through MPI & ASCII Armor + CRC-24.
+    let len: u64 = t.pick(97u64)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push_byte(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let slice: [u8] = raw.view_of()
+
+    // Table CRC-24 == reference bit-by-bit CRC-24
+    assert crc24(slice) == crc24_bit_reference(slice)
+
+    // Armor round-trip at random width 64 or 76
+    let width: u64 = if t.pick(2u64) == 0u64 { 64u64 } else { 76u64 }
+    let armored: str = encode_armor(.Message, [], slice, width, true)
+    let decoded: ArmorBlock = decode_armor_strict(armored)?
+    assert decoded.body.view_of() == slice
+
+    // MPI round-trip
+    let mpi: Mpi = Mpi.from_bytes(slice)?
+    let mbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mpi.wire_len())
+    encode_mpi(mut mbuf, mpi)
+    let (mdec, end_p) = decode_mpi(mbuf.view_of(), 0u64)?
+    assert end_p == mbuf.len()
+    assert mdec == mpi
+}
+
+test "tape_packet_framing_and_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Build a random UserId + LiteralData pair and round-trip in Old or New format.
+    let uid_len: u64 = t.pick(40u64)
+    let uid_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uid_len)
+    let i: u64 = 0u64
+    while i < uid_len {
+        uid_buf.push_byte((0x41u64 + t.pick(26u64)).to_u8())
+        i = i + 1u64
+    }
+    let body_len: u64 = t.pick(300u64)
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    i = 0u64
+    while i < body_len {
+        body_buf.push_byte(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let fmt: PacketFormat = if t.pick(2u64) == 0u64 { .Old } else { .New }
+    let pkts: Vec<Packet> = [
+        .UserId(UserIdPacket { raw: std.bytes.Bytes.into_vec(move uid_buf) }),
+        .LiteralData(LiteralDataPacket {
+            format: .Binary,
+            filename: std.bytes.of_str("f.bin"),
+            date: 1700000000u32,
+            data: std.bytes.Bytes.into_vec(move body_buf),
+        }),
+    ]
+    let wire: Vec<u8> = encode_packets(pkts.view_of(), fmt)?
+    let parsed: Vec<Packet> = parse_packets(wire.view_of())?
+    assert parsed == pkts
+
+    // Arbitrary random bytes must never trap in parse_packets or decode_armor.
+    let fuzz_len: u64 = t.pick(80u64)
+    let fuzz: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fuzz_len)
+    i = 0u64
+    while i < fuzz_len {
+        fuzz.push_byte(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let _ = try parse_packets(fuzz.view_of())
+    let _ = try decode_armor(fuzz.view_of())
+}

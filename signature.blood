@@ -1,0 +1,801 @@
+namespace openpgp_wire;
+
+/// AEAD ciphersuite pair `(SymmetricAlgorithm, AeadAlgorithm)` for Preferred AEAD subpacket (39).
+@derive(Copy, std.Eq, std.Show)
+pub struct AeadCiphersuite {
+    pub cipher: SymmetricAlgorithm,
+    pub aead: AeadAlgorithm,
+}
+
+/// Decoded payload of a Signature Subpacket (RFC 9580 §5.2.3.7).
+@derive(std.Eq, std.Show)
+pub enum SubpacketBody {
+    /// Type 2: Signature Creation Time (4-octet Unix timestamp).
+    CreationTime(u32),
+    /// Type 3: Signature Expiration Time (seconds after creation).
+    ExpirationTime(u32),
+    /// Type 4: Exportable Certification.
+    Exportable(bool),
+    /// Type 5: Trust Signature (level, amount).
+    Trust { level: u8, amount: u8 },
+    /// Type 6: Regular Expression (raw bytes, typically NUL-terminated).
+    Regexp(Vec<u8>),
+    /// Type 7: Revocable.
+    Revocable(bool),
+    /// Type 9: Key Expiration Time (seconds after key creation).
+    KeyExpiration(u32),
+    /// Type 11: Preferred Symmetric Ciphers.
+    PreferredSymmetric(Vec<SymmetricAlgorithm>),
+    /// Type 12: Revocation Key (class, pub_alg, fingerprint).
+    RevocationKey { class: u8, pub_alg: PublicKeyAlgorithm, fingerprint: Vec<u8> },
+    /// Type 16: Issuer Key ID (8 octets).
+    IssuerKeyId(KeyId),
+    /// Type 20: Notation Data.
+    NotationData { human_readable: bool, flags: [u8; 4], name: Vec<u8>, value: Vec<u8> },
+    /// Type 21: Preferred Hash Algorithms.
+    PreferredHash(Vec<HashAlgorithm>),
+    /// Type 22: Preferred Compression Algorithms.
+    PreferredCompression(Vec<CompressionAlgorithm>),
+    /// Type 23: Key Server Preferences.
+    KeyServerPrefs(Vec<u8>),
+    /// Type 24: Preferred Key Server URI.
+    PreferredKeyServer(str),
+    /// Type 25: Primary User ID.
+    PrimaryUserId(bool),
+    /// Type 26: Policy URI.
+    PolicyUri(str),
+    /// Type 27: Key Flags bitfield.
+    KeyFlags(Vec<u8>),
+    /// Type 28: Signer's User ID.
+    SignerUserId(Vec<u8>),
+    /// Type 29: Reason for Revocation (code + human-readable UTF-8/raw reason).
+    ReasonForRevocation { code: u8, reason: Vec<u8> },
+    /// Type 30: Features bitfield (e.g. bit 0 = SEIPD v1, bit 3 = SEIPD v2).
+    Features(Vec<u8>),
+    /// Type 31: Signature Target (pub_alg, hash_alg, digest).
+    SignatureTarget { pub_alg: PublicKeyAlgorithm, hash_alg: HashAlgorithm, digest: Vec<u8> },
+    /// Type 32: Embedded Signature (recursive, bounded by `MAX_DEPTH`).
+    EmbeddedSignature(std.Box<SignaturePacket>),
+    /// Type 33: Issuer Fingerprint (v4 = 20B, v6 = 32B).
+    IssuerFingerprint(Fingerprint),
+    /// Type 34: Preferred AEAD Algorithms (legacy GnuPG / draft).
+    PreferredAeadLegacy(Vec<AeadAlgorithm>),
+    /// Type 35: Intended Recipient Fingerprint.
+    IntendedRecipientFingerprint(Fingerprint),
+    /// Type 39: Preferred AEAD Ciphersuites (RFC 9580).
+    PreferredAead(Vec<AeadCiphersuite>),
+    /// Any unrecognized or experimental subpacket type.
+    Unknown { typ: u8, data: Vec<u8> },
+}
+
+/// One Signature Subpacket with its criticality bit and decoded body.
+@derive(std.Eq, std.Show)
+pub struct Subpacket {
+    pub is_critical: bool,
+    pub body: SubpacketBody,
+}
+
+/// Returns the 7-bit subpacket type ID (without the critical flag bit 7).
+pub fn Subpacket.type_id(sp: Subpacket) -> u8 {
+    match sp.body {
+        .CreationTime(_) => 2u8,
+        .ExpirationTime(_) => 3u8,
+        .Exportable(_) => 4u8,
+        .Trust { .. } => 5u8,
+        .Regexp(_) => 6u8,
+        .Revocable(_) => 7u8,
+        .KeyExpiration(_) => 9u8,
+        .PreferredSymmetric(_) => 11u8,
+        .RevocationKey { .. } => 12u8,
+        .IssuerKeyId(_) => 16u8,
+        .NotationData { .. } => 20u8,
+        .PreferredHash(_) => 21u8,
+        .PreferredCompression(_) => 22u8,
+        .KeyServerPrefs(_) => 23u8,
+        .PreferredKeyServer(_) => 24u8,
+        .PrimaryUserId(_) => 25u8,
+        .PolicyUri(_) => 26u8,
+        .KeyFlags(_) => 27u8,
+        .SignerUserId(_) => 28u8,
+        .ReasonForRevocation { .. } => 29u8,
+        .Features(_) => 30u8,
+        .SignatureTarget { .. } => 31u8,
+        .EmbeddedSignature(_) => 32u8,
+        .IssuerFingerprint(_) => 33u8,
+        .PreferredAeadLegacy(_) => 34u8,
+        .IntendedRecipientFingerprint(_) => 35u8,
+        .PreferredAead(_) => 39u8,
+        .Unknown { typ, .. } => typ & 0x7Fu8,
+    }
+}
+
+/// Returns the raw type octet including bit 7 when `is_critical` is true.
+pub fn Subpacket.raw_type_byte(sp: Subpacket) -> u8 {
+    let id: u8 = sp.type_id()
+    if sp.is_critical { id | 0x80u8 } else { id }
+}
+
+/// Cryptographic signature material: MPIs (RSA, DSA, ECDSA, EdDSA legacy, Elgamal) or raw bytes (Ed25519/Ed448).
+@derive(std.Eq, std.Show)
+pub enum SignatureData {
+    Mpis(Vec<Mpi>),
+    Raw(Vec<u8>),
+}
+
+/// Signature Packet (Tag 2 — v3, v4, and v6 RFC 9580).
+@derive(std.Eq, std.Show)
+pub struct SignaturePacket {
+    pub version: u8,
+    pub sig_type: SignatureType,
+    pub pub_alg: PublicKeyAlgorithm,
+    pub hash_alg: HashAlgorithm,
+    pub v3_creation_time: Option<u32>,
+    pub v3_issuer: Option<KeyId>,
+    pub hashed_subpackets: Vec<Subpacket>,
+    pub unhashed_subpackets: Vec<Subpacket>,
+    pub hash_prefix: [u8; 2],
+    pub salt: Vec<u8>,
+    pub signature_data: SignatureData,
+}
+
+/// Decodes a subpacket variable-length header (1, 2, or 5 octets; RFC 9580 §5.2.3.1).
+priv fn decode_subpacket_len(buf: [u8], pos: u64) -> (u64, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n { fail .UnexpectedEof }
+    let first: u8 = buf[pos]
+    if first < 192u8 {
+        return (first.to_u64(), pos + 1u64)
+    }
+    if first < 255u8 {
+        if pos + 2u64 > n { fail .UnexpectedEof }
+        let second: u64 = buf[pos + 1u64].to_u64()
+        let len: u64 = ((first.to_u64() - 192u64) << 8u64) + second + 192u64
+        return (len, pos + 2u64)
+    }
+    if pos + 5u64 > n { fail .UnexpectedEof }
+    let len: u64 = std.bytes.load_u32_be(buf, pos + 1u64).to_u64()
+    (len, pos + 5u64)
+}
+
+/// Encodes a subpacket length in minimal RFC 9580 §5.2.3.1 form (1, 2, or 5 octets).
+priv fn encode_subpacket_len(mut out: std.bytes.Bytes, len: u64) fails { Error } {
+    if len < 192u64 {
+        out.push_byte(len.to_u8())
+        return
+    }
+    if len <= 16319u64 {
+        let adj: u64 = len - 192u64
+        out.push_byte(((adj >> 8u64) + 192u64).to_u8())
+        out.push_byte((adj & 0xFFu64).to_u8())
+        return
+    }
+    if len > 0xFFFF_FFFFu64 { fail .InvalidLength }
+    out.push_byte(0xFFu8)
+    out.push_u32_be(len.to_u32())
+}
+
+priv fn decode_fingerprint_subpacket(data: [u8]) -> Fingerprint fails { Error } {
+    if data.is_empty() { fail .InvalidSubpacket("empty fingerprint subpacket") }
+    let ver: u8 = data[0u64]
+    let rest: [u8] = data[1u64..data.len()]
+    if ver == 4u8 {
+        if rest.len() != 20u64 { fail .InvalidSubpacket("v4 fingerprint must be 20 bytes") }
+        let arr: [u8; 20] = [0u8; 20]
+        let i: u64 = 0u64
+        while i < 20u64 {
+            arr[i] = rest[i]
+            i = i + 1u64
+        }
+        return .V4(arr)
+    }
+    if ver == 6u8 {
+        if rest.len() != 32u64 { fail .InvalidSubpacket("v6 fingerprint must be 32 bytes") }
+        let arr: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            arr[i] = rest[i]
+            i = i + 1u64
+        }
+        return .V6(arr)
+    }
+    .Other(ver, copy_slice_to_vec(rest))
+}
+
+priv fn decode_subpacket_body(typ: u8, data: [u8], depth: u64) -> SubpacketBody fails { Error } {
+    let n: u64 = data.len()
+    match typ {
+        2u8 => {
+            if n != 4u64 { fail .InvalidSubpacket("CreationTime must be 4 bytes") }
+            .CreationTime(std.bytes.load_u32_be(data, 0u64))
+        },
+        3u8 => {
+            if n != 4u64 { fail .InvalidSubpacket("ExpirationTime must be 4 bytes") }
+            .ExpirationTime(std.bytes.load_u32_be(data, 0u64))
+        },
+        4u8 => {
+            if n != 1u64 { fail .InvalidSubpacket("Exportable must be 1 byte") }
+            .Exportable(data[0u64] != 0u8)
+        },
+        5u8 => {
+            if n != 2u64 { fail .InvalidSubpacket("Trust must be 2 bytes") }
+            .Trust { level: data[0u64], amount: data[1u64] }
+        },
+        6u8 => .Regexp(copy_slice_to_vec(data)),
+        7u8 => {
+            if n != 1u64 { fail .InvalidSubpacket("Revocable must be 1 byte") }
+            .Revocable(data[0u64] != 0u8)
+        },
+        9u8 => {
+            if n != 4u64 { fail .InvalidSubpacket("KeyExpiration must be 4 bytes") }
+            .KeyExpiration(std.bytes.load_u32_be(data, 0u64))
+        },
+        11u8 => {
+            let list: Vec<SymmetricAlgorithm> = Vec.with_capacity<SymmetricAlgorithm>(n)
+            let i: u64 = 0u64
+            while i < n {
+                list.push(SymmetricAlgorithm.from_u8(data[i]))
+                i = i + 1u64
+            }
+            .PreferredSymmetric(move list)
+        },
+        12u8 => {
+            if n < 22u64 { fail .InvalidSubpacket("RevocationKey too short") }
+            let cls: u8 = data[0u64]
+            let alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(data[1u64])
+            let fp: Vec<u8> = copy_slice_to_vec(data[2u64..n])
+            .RevocationKey { class: cls, pub_alg: alg, fingerprint: move fp }
+        },
+        16u8 => {
+            if n != 8u64 { fail .InvalidSubpacket("IssuerKeyId must be 8 bytes") }
+            let (arr, _) = read_fixed_8(data, 0u64)?
+            .IssuerKeyId(KeyId { bytes: arr })
+        },
+        20u8 => {
+            if n < 8u64 { fail .InvalidSubpacket("NotationData header truncated") }
+            let flags: [u8; 4] = [data[0u64], data[1u64], data[2u64], data[3u64]]
+            let human: bool = (flags[0u64] & 0x80u8) != 0u8
+            let name_len: u64 = std.bytes.load_u16_be(data, 4u64).to_u64()
+            let val_len: u64 = std.bytes.load_u16_be(data, 6u64).to_u64()
+            if 8u64 + name_len + val_len != n {
+                fail .InvalidSubpacket("NotationData length mismatch")
+            }
+            let name: Vec<u8> = copy_slice_to_vec(data[8u64..(8u64 + name_len)])
+            let value: Vec<u8> = copy_slice_to_vec(data[(8u64 + name_len)..n])
+            .NotationData { human_readable: human, flags: flags, name: move name, value: move value }
+        },
+        21u8 => {
+            let list: Vec<HashAlgorithm> = Vec.with_capacity<HashAlgorithm>(n)
+            let i: u64 = 0u64
+            while i < n {
+                list.push(HashAlgorithm.from_u8(data[i]))
+                i = i + 1u64
+            }
+            .PreferredHash(move list)
+        },
+        22u8 => {
+            let list: Vec<CompressionAlgorithm> = Vec.with_capacity<CompressionAlgorithm>(n)
+            let i: u64 = 0u64
+            while i < n {
+                list.push(CompressionAlgorithm.from_u8(data[i]))
+                i = i + 1u64
+            }
+            .PreferredCompression(move list)
+        },
+        23u8 => .KeyServerPrefs(copy_slice_to_vec(data)),
+        24u8 => {
+            let s: str = try { std.text.from_utf8_slice(data)? } catch { _ => fail .InvalidUtf8 }
+            .PreferredKeyServer(s)
+        },
+        25u8 => {
+            if n != 1u64 { fail .InvalidSubpacket("PrimaryUserId must be 1 byte") }
+            .PrimaryUserId(data[0u64] != 0u8)
+        },
+        26u8 => {
+            let s: str = try { std.text.from_utf8_slice(data)? } catch { _ => fail .InvalidUtf8 }
+            .PolicyUri(s)
+        },
+        27u8 => .KeyFlags(copy_slice_to_vec(data)),
+        28u8 => .SignerUserId(copy_slice_to_vec(data)),
+        29u8 => {
+            if n < 1u64 { fail .InvalidSubpacket("ReasonForRevocation empty") }
+            let code: u8 = data[0u64]
+            let reason: Vec<u8> = copy_slice_to_vec(data[1u64..n])
+            .ReasonForRevocation { code: code, reason: move reason }
+        },
+        30u8 => .Features(copy_slice_to_vec(data)),
+        31u8 => {
+            if n < 2u64 { fail .InvalidSubpacket("SignatureTarget too short") }
+            let pa: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(data[0u64])
+            let ha: HashAlgorithm = HashAlgorithm.from_u8(data[1u64])
+            let dig: Vec<u8> = copy_slice_to_vec(data[2u64..n])
+            .SignatureTarget { pub_alg: pa, hash_alg: ha, digest: move dig }
+        },
+        32u8 => {
+            if depth >= MAX_DEPTH { fail .DepthLimitExceeded }
+            let inner: SignaturePacket = decode_signature_body_depth(data, depth + 1u64)?
+            .EmbeddedSignature(std.Box.new(move inner))
+        },
+        33u8 => .IssuerFingerprint(decode_fingerprint_subpacket(data)?),
+        34u8 => {
+            let list: Vec<AeadAlgorithm> = Vec.with_capacity<AeadAlgorithm>(n)
+            let i: u64 = 0u64
+            while i < n {
+                list.push(AeadAlgorithm.from_u8(data[i]))
+                i = i + 1u64
+            }
+            .PreferredAeadLegacy(move list)
+        },
+        35u8 => .IntendedRecipientFingerprint(decode_fingerprint_subpacket(data)?),
+        39u8 => {
+            if (n & 1u64) != 0u64 { fail .InvalidSubpacket("PreferredAead length must be even") }
+            let pairs: u64 = n >> 1u64
+            let list: Vec<AeadCiphersuite> = Vec.with_capacity<AeadCiphersuite>(pairs)
+            let i: u64 = 0u64
+            while i < n {
+                list.push(AeadCiphersuite {
+                    cipher: SymmetricAlgorithm.from_u8(data[i]),
+                    aead: AeadAlgorithm.from_u8(data[i + 1u64]),
+                })
+                i = i + 2u64
+            }
+            .PreferredAead(move list)
+        },
+        other => .Unknown { typ: other, data: copy_slice_to_vec(data) },
+    }
+}
+
+priv fn decode_subpacket_list(buf: [u8], depth: u64) -> Vec<Subpacket> fails { Error } {
+    let n: u64 = buf.len()
+    let cap: u64 = if n == 0u64 { 0u64 } else { 8u64 }
+    let out: Vec<Subpacket> = Vec.with_capacity<Subpacket>(cap)
+    let pos: u64 = 0u64
+    while pos < n {
+        let (sp_len, p1) = decode_subpacket_len(buf, pos)?
+        if sp_len == 0u64 {
+            fail .InvalidSubpacket("zero-length signature subpacket")
+        }
+        if p1 + sp_len > n {
+            fail .UnexpectedEof
+        }
+        let raw_typ: u8 = buf[p1]
+        let is_critical: bool = (raw_typ & 0x80u8) != 0u8
+        let typ: u8 = raw_typ & 0x7Fu8
+        let body_start: u64 = p1 + 1u64
+        let body_end: u64 = p1 + sp_len
+        let body: SubpacketBody = decode_subpacket_body(typ, buf[body_start..body_end], depth)?
+        out.push(Subpacket { is_critical: is_critical, body: move body })
+        pos = body_end
+    }
+    out
+}
+
+priv fn encode_subpacket_body(mut out: std.bytes.Bytes, body: SubpacketBody) fails { Error } {
+    match body {
+        .CreationTime(t) => out.push_u32_be(t),
+        .ExpirationTime(t) => out.push_u32_be(t),
+        .Exportable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        .Trust { level, amount } => {
+            out.push_byte(level)
+            out.push_byte(amount)
+        },
+        .Regexp(bs) => out.push_bytes(bs.view_of()),
+        .Revocable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        .KeyExpiration(t) => out.push_u32_be(t),
+        .PreferredSymmetric(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                out.push_byte(list[i].to_u8())
+                i = i + 1u64
+            }
+        },
+        .RevocationKey { class, pub_alg, fingerprint } => {
+            out.push_byte(class)
+            out.push_byte(pub_alg.to_u8())
+            out.push_bytes(fingerprint.view_of())
+        },
+        .IssuerKeyId(kid) => out.push_bytes(kid.bytes),
+        .NotationData { human_readable, flags, name, value } => {
+            let f0: u8 = if human_readable { flags[0u64] | 0x80u8 } else { flags[0u64] & 0x7Fu8 }
+            out.push_byte(f0)
+            out.push_byte(flags[1u64])
+            out.push_byte(flags[2u64])
+            out.push_byte(flags[3u64])
+            if name.len() > 0xFFFFu64 || value.len() > 0xFFFFu64 { fail .InvalidLength }
+            out.push_u16_be(name.len().to_u16())
+            out.push_u16_be(value.len().to_u16())
+            out.push_bytes(name.view_of())
+            out.push_bytes(value.view_of())
+        },
+        .PreferredHash(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                out.push_byte(list[i].to_u8())
+                i = i + 1u64
+            }
+        },
+        .PreferredCompression(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                out.push_byte(list[i].to_u8())
+                i = i + 1u64
+            }
+        },
+        .KeyServerPrefs(bs) => out.push_bytes(bs.view_of()),
+        .PreferredKeyServer(s) => out.push_str(s),
+        .PrimaryUserId(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        .PolicyUri(s) => out.push_str(s),
+        .KeyFlags(bs) => out.push_bytes(bs.view_of()),
+        .SignerUserId(bs) => out.push_bytes(bs.view_of()),
+        .ReasonForRevocation { code, reason } => {
+            out.push_byte(code)
+            out.push_bytes(reason.view_of())
+        },
+        .Features(bs) => out.push_bytes(bs.view_of()),
+        .SignatureTarget { pub_alg, hash_alg, digest } => {
+            out.push_byte(pub_alg.to_u8())
+            out.push_byte(hash_alg.to_u8())
+            out.push_bytes(digest.view_of())
+        },
+        .EmbeddedSignature(boxed) => {
+            encode_signature_body(mut out, boxed.view())?
+        },
+        .IssuerFingerprint(fp) => {
+            out.push_byte(fp.version())
+            match fp {
+                .V4(arr) => out.push_bytes(arr),
+                .V6(arr) => out.push_bytes(arr),
+                .Other(_, bs) => out.push_bytes(bs.view_of()),
+            }
+        },
+        .PreferredAeadLegacy(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                out.push_byte(list[i].to_u8())
+                i = i + 1u64
+            }
+        },
+        .IntendedRecipientFingerprint(fp) => {
+            out.push_byte(fp.version())
+            match fp {
+                .V4(arr) => out.push_bytes(arr),
+                .V6(arr) => out.push_bytes(arr),
+                .Other(_, bs) => out.push_bytes(bs.view_of()),
+            }
+        },
+        .PreferredAead(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                out.push_byte(list[i].cipher.to_u8())
+                out.push_byte(list[i].aead.to_u8())
+                i = i + 1u64
+            }
+        },
+        .Unknown { data, .. } => out.push_bytes(data.view_of()),
+    }
+}
+
+priv fn encode_subpacket_list(sps: [Subpacket]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sps.len() * 12u64)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < sps.len() {
+        tmp.clear()
+        encode_subpacket_body(mut tmp, sps[i].body)?
+        let sp_len: u64 = 1u64 + tmp.len()
+        encode_subpacket_len(mut out, sp_len)?
+        out.push_byte(sps[i].raw_type_byte())
+        out.push_bytes(tmp.view_of())
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_signature_data(pub_alg: PublicKeyAlgorithm, buf: [u8], pos: u64) -> SignatureData fails { Error } {
+    let n: u64 = buf.len()
+    match pub_alg {
+        .RsaEncryptOrSign | .RsaSignOnly => {
+            let (m0, p1) = decode_mpi(buf, pos)?
+            if p1 != n { fail .TrailingData }
+            let mpis: Vec<Mpi> = Vec.with_capacity<Mpi>(1u64)
+            mpis.push(move m0)
+            .Mpis(move mpis)
+        },
+        .Dsa | .Ecdsa | .EdDsaLegacy | .ElgamalEncryptOrSign => {
+            let (r, p1) = decode_mpi(buf, pos)?
+            let (s, p2) = decode_mpi(buf, p1)?
+            if p2 != n { fail .TrailingData }
+            let mpis: Vec<Mpi> = Vec.with_capacity<Mpi>(2u64)
+            mpis.push(move r)
+            mpis.push(move s)
+            .Mpis(move mpis)
+        },
+        .Ed25519 => {
+            if n - pos != 64u64 { fail .InvalidPacketBody("Ed25519 signature must be 64 bytes") }
+            .Raw(copy_slice_to_vec(buf[pos..n]))
+        },
+        .Ed448 => {
+            if n - pos != 114u64 { fail .InvalidPacketBody("Ed448 signature must be 114 bytes") }
+            .Raw(copy_slice_to_vec(buf[pos..n]))
+        },
+        _ => .Raw(copy_slice_to_vec(buf[pos..n])),
+    }
+}
+
+priv fn decode_signature_body_depth(body: [u8], depth: u64) -> SignaturePacket fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let n: u64 = body.len()
+    if n < 2u64 { fail .UnexpectedEof }
+    let version: u8 = body[0u64]
+
+    if version == 3u8 || version == 2u8 {
+        // v3: version(1), hashed_len==5(1), sig_type(1), creation(4), issuer(8), pub_alg(1), hash_alg(1), hash_prefix(2), sig_data
+        if n < 19u64 { fail .UnexpectedEof }
+        if body[1u64] != 5u8 { fail .InvalidPacketBody("v3 signature hashed material length must be 5") }
+        let sig_type: SignatureType = SignatureType.from_u8(body[2u64])
+        let created: u32 = std.bytes.load_u32_be(body, 3u64)
+        let (issuer_arr, _) = read_fixed_8(body, 7u64)?
+        let pub_alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[15u64])
+        let hash_alg: HashAlgorithm = HashAlgorithm.from_u8(body[16u64])
+        let hp: [u8; 2] = [body[17u64], body[18u64]]
+        let sig_data: SignatureData = decode_signature_data(pub_alg, body, 19u64)?
+        return SignaturePacket {
+            version: version,
+            sig_type: sig_type,
+            pub_alg: pub_alg,
+            hash_alg: hash_alg,
+            v3_creation_time: .Some(created),
+            v3_issuer: .Some(KeyId { bytes: issuer_arr }),
+            hashed_subpackets: [],
+            unhashed_subpackets: [],
+            hash_prefix: hp,
+            salt: [],
+            signature_data: move sig_data,
+        }
+    }
+
+    if version == 4u8 {
+        // v4: version(1), sig_type(1), pub_alg(1), hash_alg(1), hashed_len(2), hashed(...), unhashed_len(2), unhashed(...), hp(2), sig_data
+        if n < 10u64 { fail .UnexpectedEof }
+        let sig_type: SignatureType = SignatureType.from_u8(body[1u64])
+        let pub_alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[2u64])
+        let hash_alg: HashAlgorithm = HashAlgorithm.from_u8(body[3u64])
+        let hlen: u64 = std.bytes.load_u16_be(body, 4u64).to_u64()
+        let hstart: u64 = 6u64
+        let hend: u64 = hstart + hlen
+        if hend + 2u64 > n { fail .UnexpectedEof }
+        let hsubs: Vec<Subpacket> = decode_subpacket_list(body[hstart..hend], depth)?
+        let ulen: u64 = std.bytes.load_u16_be(body, hend).to_u64()
+        let ustart: u64 = hend + 2u64
+        let uend: u64 = ustart + ulen
+        if uend + 2u64 > n { fail .UnexpectedEof }
+        let usubs: Vec<Subpacket> = decode_subpacket_list(body[ustart..uend], depth)?
+        let hp: [u8; 2] = [body[uend], body[uend + 1u64]]
+        let sig_data: SignatureData = decode_signature_data(pub_alg, body, uend + 2u64)?
+        return SignaturePacket {
+            version: 4u8,
+            sig_type: sig_type,
+            pub_alg: pub_alg,
+            hash_alg: hash_alg,
+            v3_creation_time: .None,
+            v3_issuer: .None,
+            hashed_subpackets: move hsubs,
+            unhashed_subpackets: move usubs,
+            hash_prefix: hp,
+            salt: [],
+            signature_data: move sig_data,
+        }
+    }
+
+    if version == 6u8 {
+        // v6 (RFC 9580 §5.2.3): version(1), sig_type(1), pub_alg(1), hash_alg(1),
+        // hashed_len(4), hashed(...), unhashed_len(4), unhashed(...), hp(2), salt_len(1), salt(salt_len), sig_data
+        if n < 15u64 { fail .UnexpectedEof }
+        let sig_type: SignatureType = SignatureType.from_u8(body[1u64])
+        let pub_alg: PublicKeyAlgorithm = PublicKeyAlgorithm.from_u8(body[2u64])
+        let hash_alg: HashAlgorithm = HashAlgorithm.from_u8(body[3u64])
+        let hlen: u64 = std.bytes.load_u32_be(body, 4u64).to_u64()
+        let hstart: u64 = 8u64
+        let hend: u64 = hstart + hlen
+        if hend + 4u64 > n { fail .UnexpectedEof }
+        let hsubs: Vec<Subpacket> = decode_subpacket_list(body[hstart..hend], depth)?
+        let ulen: u64 = std.bytes.load_u32_be(body, hend).to_u64()
+        let ustart: u64 = hend + 4u64
+        let uend: u64 = ustart + ulen
+        if uend + 3u64 > n { fail .UnexpectedEof }
+        let usubs: Vec<Subpacket> = decode_subpacket_list(body[ustart..uend], depth)?
+        let hp: [u8; 2] = [body[uend], body[uend + 1u64]]
+        let salt_len: u64 = body[uend + 2u64].to_u64()
+        let salt_start: u64 = uend + 3u64
+        let salt_end: u64 = salt_start + salt_len
+        if salt_end > n { fail .UnexpectedEof }
+        match hash_alg.v6_salt_len() {
+            .Some(expected) => {
+                if salt_len != expected {
+                    fail .InvalidPacketBody("v6 signature salt length mismatch for hash algorithm")
+                }
+            },
+            .None => fail .InvalidPacketBody("unsupported hash algorithm in v6 signature"),
+        }
+        let salt: Vec<u8> = copy_slice_to_vec(body[salt_start..salt_end])
+        let sig_data: SignatureData = decode_signature_data(pub_alg, body, salt_end)?
+        return SignaturePacket {
+            version: 6u8,
+            sig_type: sig_type,
+            pub_alg: pub_alg,
+            hash_alg: hash_alg,
+            v3_creation_time: .None,
+            v3_issuer: .None,
+            hashed_subpackets: move hsubs,
+            unhashed_subpackets: move usubs,
+            hash_prefix: hp,
+            salt: move salt,
+            signature_data: move sig_data,
+        }
+    }
+
+    fail .InvalidVersion(version)
+}
+
+/// Decodes a Signature Packet (Tag 2) body.
+pub fn decode_signature_body(body: [u8]) -> SignaturePacket fails { Error } {
+    decode_signature_body_depth(body, 0u64)?
+}
+
+/// Encodes a Signature Packet (Tag 2) body into `out`.
+pub fn encode_signature_body(mut out: std.bytes.Bytes, sig: SignaturePacket) fails { Error } {
+    out.push_byte(sig.version)
+    if sig.version == 2u8 || sig.version == 3u8 {
+        out.push_byte(5u8)
+        out.push_byte(sig.sig_type.to_u8())
+        let created: u32 = match sig.v3_creation_time { .Some(t) => t, .None => 0u32 }
+        out.push_u32_be(created)
+        let issuer: KeyId = match sig.v3_issuer { .Some(k) => k, .None => KeyId { bytes: [0u8; 8] } }
+        out.push_bytes(issuer.bytes)
+        out.push_byte(sig.pub_alg.to_u8())
+        out.push_byte(sig.hash_alg.to_u8())
+        out.push_bytes(sig.hash_prefix)
+    } else if sig.version == 4u8 {
+        out.push_byte(sig.sig_type.to_u8())
+        out.push_byte(sig.pub_alg.to_u8())
+        out.push_byte(sig.hash_alg.to_u8())
+        let hbytes: Vec<u8> = encode_subpacket_list(sig.hashed_subpackets.view_of())?
+        let ubytes: Vec<u8> = encode_subpacket_list(sig.unhashed_subpackets.view_of())?
+        if hbytes.len() > 0xFFFFu64 || ubytes.len() > 0xFFFFu64 { fail .InvalidLength }
+        out.push_u16_be(hbytes.len().to_u16())
+        out.push_bytes(hbytes.view_of())
+        out.push_u16_be(ubytes.len().to_u16())
+        out.push_bytes(ubytes.view_of())
+        out.push_bytes(sig.hash_prefix)
+    } else if sig.version == 6u8 {
+        out.push_byte(sig.sig_type.to_u8())
+        out.push_byte(sig.pub_alg.to_u8())
+        out.push_byte(sig.hash_alg.to_u8())
+        let hbytes: Vec<u8> = encode_subpacket_list(sig.hashed_subpackets.view_of())?
+        let ubytes: Vec<u8> = encode_subpacket_list(sig.unhashed_subpackets.view_of())?
+        if hbytes.len() > 0xFFFF_FFFFu64 || ubytes.len() > 0xFFFF_FFFFu64 { fail .InvalidLength }
+        out.push_u32_be(hbytes.len().to_u32())
+        out.push_bytes(hbytes.view_of())
+        out.push_u32_be(ubytes.len().to_u32())
+        out.push_bytes(ubytes.view_of())
+        out.push_bytes(sig.hash_prefix)
+        if sig.salt.len() > 255u64 { fail .InvalidLength }
+        out.push_byte(sig.salt.len().to_u8())
+        out.push_bytes(sig.salt.view_of())
+    } else {
+        fail .InvalidVersion(sig.version)
+    }
+
+    match sig.signature_data {
+        .Mpis(mpis) => {
+            let i: u64 = 0u64
+            while i < mpis.len() {
+                encode_mpi(mut out, mpis[i])
+                i = i + 1u64
+            }
+        },
+        .Raw(bs) => out.push_bytes(bs.view_of()),
+    }
+}
+
+/// Returns the Signature Creation Time (from v3 header or hashed subpackets).
+pub fn SignaturePacket.creation_time(sig: SignaturePacket) -> Option<u32> {
+    if sig.v3_creation_time is .Some(t) {
+        return .Some(t)
+    }
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .CreationTime(t) => return .Some(t),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Returns the first Key Expiration Time subpacket in the hashed area, if present.
+pub fn SignaturePacket.key_expiration_time(sig: SignaturePacket) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .KeyExpiration(d) => return .Some(d),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Returns the Issuer Key ID (v3 field, or IssuerKeyId subpacket in hashed or unhashed area).
+pub fn SignaturePacket.issuer_key_id(sig: SignaturePacket) -> Option<KeyId> {
+    if sig.v3_issuer is .Some(k) {
+        return .Some(k)
+    }
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .IssuerKeyId(k) => return .Some(k),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < sig.unhashed_subpackets.len() {
+        match sig.unhashed_subpackets[j].body {
+            .IssuerKeyId(k) => return .Some(k),
+            _ => (),
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Returns the Issuer Fingerprint subpacket (checking hashed first, then unhashed).
+pub fn SignaturePacket.issuer_fingerprint(sig: SignaturePacket) -> Option<Fingerprint> {
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .IssuerFingerprint(fp) => return .Some(fp.clone()),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < sig.unhashed_subpackets.len() {
+        match sig.unhashed_subpackets[j].body {
+            .IssuerFingerprint(fp) => return .Some(fp.clone()),
+            _ => (),
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Returns the first octet of the KeyFlags subpacket in the hashed area, if present.
+pub fn SignaturePacket.key_flags_byte(sig: SignaturePacket) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .KeyFlags(bs) => {
+                if !bs.is_empty() { return .Some(bs[0u64]) }
+                return .Some(0u8)
+            },
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Returns true if the hashed area marks this certification as Primary User ID.
+pub fn SignaturePacket.is_primary_user_id(sig: SignaturePacket) -> bool {
+    let i: u64 = 0u64
+    while i < sig.hashed_subpackets.len() {
+        match sig.hashed_subpackets[i].body {
+            .PrimaryUserId(b) => return b,
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    false
+}

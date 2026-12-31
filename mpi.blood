@@ -1,0 +1,98 @@
+namespace openpgp_wire;
+
+/// Multi-Precision Integer (RFC 9580 §3.2): 2-octet big-endian bit length
+/// followed by `ceil(bit_length / 8)` big-endian magnitude octets with exact MSB.
+@derive(std.Eq, std.Show)
+pub struct Mpi {
+    pub bit_length: u16,
+    pub data: Vec<u8>,
+}
+
+/// Computes the exact bit count of a non-zero leading byte (`1..=8`).
+priv fn byte_bit_len(b: u8) -> u16 {
+    if b >= 128u8 { return 8u16 }
+    if b >= 64u8 { return 7u16 }
+    if b >= 32u8 { return 6u16 }
+    if b >= 16u8 { return 5u16 }
+    if b >= 8u8 { return 4u16 }
+    if b >= 4u8 { return 3u16 }
+    if b >= 2u8 { return 2u16 }
+    if b >= 1u8 { return 1u16 }
+    0u16
+}
+
+/// Constructs a canonical `Mpi` from raw big-endian magnitude bytes, stripping leading zero bytes.
+pub fn Mpi.from_bytes(raw: [u8]) -> Mpi fails { Error } {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n && raw[i] == 0u8 {
+        i = i + 1u64
+    }
+    if i == n {
+        return Mpi { bit_length: 0u16, data: [] }
+    }
+    let trimmed: [u8] = raw[i..n]
+    let byte_len: u64 = trimmed.len()
+    if byte_len > 2048u64 {
+        fail .InvalidMpi("MPI exceeds 16384-bit maximum")
+    }
+    let bits: u64 = ((byte_len - 1u64) << 3u64) + byte_bit_len(trimmed[0u64]).to_u64()
+    if bits > MAX_MPI_BITS.to_u64() {
+        fail .InvalidMpi("MPI exceeds 16384-bit maximum")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    out.push_bytes(trimmed)
+    Mpi {
+        bit_length: bits.to_u16(),
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Returns the encoded wire size (`2 + data.len()`) in bytes.
+pub fn Mpi.wire_len(m: Mpi) -> u64 {
+    2u64 + m.data.len()
+}
+
+/// Decodes a single MPI starting at `buf[pos..]` with strict MSB validation (RFC 9580 §3.2).
+/// Returns `(mpi, next_pos)`.
+pub fn decode_mpi(buf: [u8], pos: u64) -> (Mpi, u64) fails { Error } {
+    let n: u64 = buf.len()
+    if pos + 2u64 > n {
+        fail .UnexpectedEof
+    }
+    let bits: u16 = std.bytes.load_u16_be(buf, pos)
+    if bits > MAX_MPI_BITS {
+        fail .InvalidMpi("MPI bit length exceeds maximum (16384)")
+    }
+    let byte_len: u64 = (bits.to_u64() + 7u64) >> 3u64
+    let data_start: u64 = pos + 2u64
+    let data_end: u64 = data_start + byte_len
+    if data_end > n {
+        fail .UnexpectedEof
+    }
+    if bits == 0u16 {
+        return (Mpi { bit_length: 0u16, data: [] }, data_end)
+    }
+    // Validate exact MSB (leading_zeros of first byte must match declared bit_length).
+    let first: u8 = buf[data_start]
+    if first == 0u8 {
+        fail .InvalidMpi("MPI has forbidden leading zero byte")
+    }
+    let actual_top_bits: u16 = byte_bit_len(first)
+    let expected_top_bits: u16 = (((bits - 1u16) & 7u16) + 1u16)
+    if actual_top_bits != expected_top_bits {
+        fail .InvalidMpi("MPI bit_length does not match leading byte MSB")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len)
+    out.push_bytes(buf[data_start..data_end])
+    (Mpi {
+        bit_length: bits,
+        data: std.bytes.Bytes.into_vec(move out),
+    }, data_end)
+}
+
+/// Appends the wire encoding of `mpi` (`u16_be(bit_length) || data`) into `out`.
+pub fn encode_mpi(mut out: std.bytes.Bytes, mpi: Mpi) {
+    out.push_u16_be(mpi.bit_length)
+    out.push_bytes(mpi.data.view_of())
+}

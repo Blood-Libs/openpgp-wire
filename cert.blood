@@ -1,0 +1,243 @@
+namespace openpgp_wire;
+
+/// User ID paired with its certification and revocation signatures in a Transferable Public Key.
+@derive(std.Eq, std.Show)
+pub struct CertifiedUserId {
+    pub user_id: UserIdPacket,
+    pub self_signatures: Vec<SignaturePacket>,
+    pub revocations: Vec<SignaturePacket>,
+    pub third_party_signatures: Vec<SignaturePacket>,
+}
+
+/// Subkey paired with its binding and revocation signatures in a Transferable Public Key.
+@derive(std.Eq, std.Show)
+pub struct CertifiedSubkey {
+    pub subkey: PublicKeyPacket,
+    pub binding_signatures: Vec<SignaturePacket>,
+    pub revocations: Vec<SignaturePacket>,
+}
+
+/// Structured Transferable Public Key (TPK / Certificate) view (RFC 9580 §10.1).
+@derive(std.Eq, std.Show)
+pub struct Certificate {
+    pub primary_key: PublicKeyPacket,
+    pub direct_key_signatures: Vec<SignaturePacket>,
+    pub revocations: Vec<SignaturePacket>,
+    pub user_ids: Vec<CertifiedUserId>,
+    pub user_attributes: Vec<UserAttributePacket>,
+    pub subkeys: Vec<CertifiedSubkey>,
+}
+
+priv fn sig_is_self_issued(sig: SignaturePacket, primary_fp: Fingerprint, primary_kid: KeyId) -> bool {
+    match sig.issuer_fingerprint() {
+        .Some(fp) => return fp == primary_fp,
+        .None => (),
+    }
+    match sig.issuer_key_id() {
+        .Some(kid) => return kid == primary_kid,
+        .None => (),
+    }
+    false
+}
+
+/// Groups a decoded packet stream into a structured Transferable Public Key (`Certificate`).
+/// Accepts a leading `PublicKey` (or `SecretKey`, extracting its public portion) followed by
+/// direct-key signatures, revocations, User IDs + certifications, User Attributes, and Subkeys + bindings.
+pub fn inspect_certificate(packets: [Packet]) -> Certificate fails { Error } {
+    if packets.is_empty() {
+        fail .InvalidPacketBody("empty packet stream for certificate")
+    }
+    let primary_key: PublicKeyPacket = match packets[0u64] {
+        .PublicKey(pk) => pk.clone(),
+        .SecretKey(sk) => sk.public_key.clone(),
+        _ => fail .InvalidPacketBody("certificate must start with PublicKey or SecretKey packet"),
+    }
+    let primary_fp: Fingerprint = primary_key.fingerprint()?
+    let primary_kid: KeyId = primary_fp.key_id()
+
+    let direct_sigs: Vec<SignaturePacket> = Vec.new<SignaturePacket>()
+    let revocations: Vec<SignaturePacket> = Vec.new<SignaturePacket>()
+    let user_ids: Vec<CertifiedUserId> = Vec.new<CertifiedUserId>()
+    let user_attrs: Vec<UserAttributePacket> = Vec.new<UserAttributePacket>()
+    let subkeys: Vec<CertifiedSubkey> = Vec.new<CertifiedSubkey>()
+
+    // Section state: 0 = Primary, 1 = UserId, 2 = UserAttribute, 3 = Subkey
+    let section: u8 = 0u8
+    let i: u64 = 1u64
+    let n: u64 = packets.len()
+    while i < n {
+        match packets[i] {
+            .UserId(uid) => {
+                user_ids.push(CertifiedUserId {
+                    user_id: uid.clone(),
+                    self_signatures: [],
+                    revocations: [],
+                    third_party_signatures: [],
+                })
+                section = 1u8
+            },
+            .UserAttribute(ua) => {
+                user_attrs.push(ua.clone())
+                section = 2u8
+            },
+            .PublicSubkey(sub) => {
+                subkeys.push(CertifiedSubkey {
+                    subkey: sub.clone(),
+                    binding_signatures: [],
+                    revocations: [],
+                })
+                section = 3u8
+            },
+            .SecretSubkey(sub) => {
+                subkeys.push(CertifiedSubkey {
+                    subkey: sub.public_key.clone(),
+                    binding_signatures: [],
+                    revocations: [],
+                })
+                section = 3u8
+            },
+            .Signature(sig) => {
+                if section == 0u8 {
+                    match sig.sig_type {
+                        .KeyRevocation => revocations.push(sig.clone()),
+                        _ => direct_sigs.push(sig.clone()),
+                    }
+                } else if section == 1u8 && !user_ids.is_empty() {
+                    let cur: CertifiedUserId = try {
+                        user_ids.pop()?
+                    } catch {
+                        _ => fail .InvalidPacketBody("unexpected empty user_ids"),
+                    }
+                    match sig.sig_type {
+                        .CertRevocation => cur.revocations.push(sig.clone()),
+                        _ => {
+                            if sig_is_self_issued(sig, primary_fp, primary_kid) {
+                                cur.self_signatures.push(sig.clone())
+                            } else {
+                                cur.third_party_signatures.push(sig.clone())
+                            }
+                        },
+                    }
+                    user_ids.push(move cur)
+                } else if section == 3u8 && !subkeys.is_empty() {
+                    let cur: CertifiedSubkey = try {
+                        subkeys.pop()?
+                    } catch {
+                        _ => fail .InvalidPacketBody("unexpected empty subkeys"),
+                    }
+                    match sig.sig_type {
+                        .SubkeyRevocation => cur.revocations.push(sig.clone()),
+                        _ => cur.binding_signatures.push(sig.clone()),
+                    }
+                    subkeys.push(move cur)
+                }
+            },
+            .Trust(_) => (),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+
+    Certificate {
+        primary_key: move primary_key,
+        direct_key_signatures: move direct_sigs,
+        revocations: move revocations,
+        user_ids: move user_ids,
+        user_attributes: move user_attrs,
+        subkeys: move subkeys,
+    }
+}
+
+/// Decodes an ASCII-Armored OpenPGP certificate (`PUBLIC KEY BLOCK` or `PRIVATE KEY BLOCK`)
+/// and inspects its Transferable Public Key structure.
+pub fn parse_armored_certificate(input: [u8]) -> Certificate fails { Error } {
+    let block: ArmorBlock = decode_armor(input)?
+    let packets: Vec<Packet> = parse_packets(block.body.view_of())?
+    inspect_certificate(packets.view_of())?
+}
+
+pub fn Certificate.primary_fingerprint(cert: Certificate) -> Fingerprint fails { Error } {
+    cert.primary_key.fingerprint()?
+}
+
+pub fn Certificate.primary_key_id(cert: Certificate) -> KeyId fails { Error } {
+    cert.primary_key.key_id()?
+}
+
+pub fn Certificate.is_revoked(cert: Certificate) -> bool {
+    !cert.revocations.is_empty()
+}
+
+/// Returns the Primary User ID string (preferring one explicitly marked `PrimaryUserId(true)`).
+pub fn Certificate.primary_user_id(cert: Certificate) -> Option<str> {
+    let i: u64 = 0u64
+    while i < cert.user_ids.len() {
+        let j: u64 = 0u64
+        while j < cert.user_ids[i].self_signatures.len() {
+            if cert.user_ids[i].self_signatures[j].is_primary_user_id() {
+                match try cert.user_ids[i].user_id.as_str() {
+                    .Ok(s) => return .Some(s),
+                    .Err(_) => (),
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if !cert.user_ids.is_empty() {
+        match try cert.user_ids[0u64].user_id.as_str() {
+            .Ok(s) => return .Some(s),
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+/// Returns the effective KeyFlags first octet from direct-key or primary-UID self-signatures.
+pub fn Certificate.effective_key_flags(cert: Certificate) -> Option<u8> {
+    let i: u64 = 0u64
+    while i < cert.direct_key_signatures.len() {
+        if cert.direct_key_signatures[i].key_flags_byte() is .Some(f) {
+            return .Some(f)
+        }
+        i = i + 1u64
+    }
+    let u: u64 = 0u64
+    while u < cert.user_ids.len() {
+        let s: u64 = 0u64
+        while s < cert.user_ids[u].self_signatures.len() {
+            if cert.user_ids[u].self_signatures[s].key_flags_byte() is .Some(f) {
+                return .Some(f)
+            }
+            s = s + 1u64
+        }
+        u = u + 1u64
+    }
+    .None
+}
+
+/// Returns the absolute Unix expiration timestamp (`creation_time + key_expiration`) if set.
+pub fn Certificate.expiration_timestamp(cert: Certificate) -> Option<u64> {
+    let base: u64 = cert.primary_key.creation_time.to_u64()
+    let i: u64 = 0u64
+    while i < cert.direct_key_signatures.len() {
+        match cert.direct_key_signatures[i].key_expiration_time() {
+            .Some(delta) if delta > 0u32 => return .Some(base + delta.to_u64()),
+            _ => (),
+        }
+        i = i + 1u64
+    }
+    let u: u64 = 0u64
+    while u < cert.user_ids.len() {
+        let s: u64 = 0u64
+        while s < cert.user_ids[u].self_signatures.len() {
+            match cert.user_ids[u].self_signatures[s].key_expiration_time() {
+                .Some(delta) if delta > 0u32 => return .Some(base + delta.to_u64()),
+                _ => (),
+            }
+            s = s + 1u64
+        }
+        u = u + 1u64
+    }
+    .None
+}
