@@ -1,0 +1,30 @@
+# openpgp-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 9580/4880 OpenPGP binary packet codec, ASCII Armor + table-driven CRC-24, v4/v6 fingerprints, S2K, signature subpackets, and certificate inspector
+
+- Version: v0.1.0
+- Package name: openpgp_wire
+- Install: `blood pkg add github:Blood-Libs/openpgp-wire@v0.1.0 --name openpgp_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/openpgp-wire
+- Docs: https://blood-libs.github.io/openpgp-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.372 ms vs Rust 1.006 ms (2.70x Rust/Blood)
+- WASM32: Blood 0.510 ms vs Rust 1.534 ms
+- Native ELF: Blood 258.7 KiB vs Rust 1338.2 KiB (-81%)
+- Peak RSS: Blood 1920 KiB vs Rust 3300 KiB (-42%)
+
+## Modules (9 source files, 4823 LOC, 36 pub fn)
+- `armor.blood` (582 LOC, 8 pub fn, 3 pub types)
+- `cert.blood` (243 LOC, 2 pub fn, 3 pub types)
+- `crc24.blood` (84 LOC, 1 pub fn, 3 pub types)
+- `error.blood` (27 LOC, 0 pub fn, 3 pub types)
+- `key.blood` (666 LOC, 10 pub fn, 5 pub types)
+- `mpi.blood` (98 LOC, 2 pub fn, 1 pub types)
+- `packet.blood` (728 LOC, 9 pub fn, 16 pub types)
+- `signature.blood` (801 LOC, 2 pub fn, 5 pub types)
+- `types.blood` (687 LOC, 2 pub fn, 14 pub types)
